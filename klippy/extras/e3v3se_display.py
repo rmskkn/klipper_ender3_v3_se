@@ -149,24 +149,24 @@ class E3v3seDisplayMacro:
         printer = self.config.get_printer()
         parent = printer.lookup_object("e3v3se_display")
         id = config.get_name().split()[1]
-        
+
         if not id.startswith("MACRO"):
             parent.error("Invalid section '%s'" % id)
             raise Exception("Invalid section '%s'" % id)
-        
+
         gcode = config.get("gcode")
         label = config.get("label")
         icon = config.getint("icon", 14) # Defaults to icon_file
 
         parent.log("E3V3SE Display MACRO: id: '%s' label: '%s' icon: '%i' gcode: '%s'" % (id, label, icon, gcode))
-        
+
         parent.custom_macros.append({
             "id": id,
             "icon": icon,
             "label": label,
             "gcode": gcode
         })
-        
+
 
 class E3v3seDisplay:
 
@@ -209,6 +209,8 @@ class E3v3seDisplay:
     select_confirm = select_t()
     select_cancel = select_t()
     select_misc = select_t()
+    select_icon_finder = select_t()
+    select_print_preview = select_t()
 
     index_file = MROWS
     index_prepare = MROWS
@@ -242,8 +244,6 @@ class E3v3seDisplay:
     Step = 19
     Step_value = 20
     FeatureNotAvailable = 21
-    ManualProbeProcess = 22
-    MessagePopup = 23
 
     # Last Process ID
     Last_Prepare = 21
@@ -266,6 +266,13 @@ class E3v3seDisplay:
 
     Print_window = 33
     Popup_Window = 34
+
+    # New menus
+    ManualProbeProcess = 35
+    MessagePopup = 36
+    IconFinder = 37
+
+    print_preview = 38
 
     MINUNITMULT = 10
 
@@ -389,6 +396,7 @@ class E3v3seDisplay:
     icon_confirm_button = 73
     icon_Info_0 = 90
     icon_Info_1 = 91
+    icon_preview_placeholder = 143
 
     icon_progress_0 = 145
     icon_nozzle_heating_0 = 110
@@ -488,6 +496,9 @@ class E3v3seDisplay:
     icon_TEXT_max_acceleration_y = 113
     icon_TEXT_max_acceleration_z = 114
     icon_TEXT_max_acceleration_e = 115
+    icon_TEXT_estimated_time = 127
+    icon_TEXT_filament_used = 128
+    icon_TEXT_layer_height = 129
     icon_TEXT_hardware_version = 156
     icon_TEXT_bed_size = 59
     icon_TEXT_contact = 60
@@ -569,7 +580,7 @@ class E3v3seDisplay:
         self.manual_probe = None
         self.manual_probe_step_index = 0
         self.stepper_z = config.getsection("stepper_z")
-        
+
         # Custom macro feature
         self.custom_macros = []
 
@@ -580,7 +591,10 @@ class E3v3seDisplay:
         self.display_status = None
         self.last_display_status = None
         self.printer.register_event_handler("klippy:notify_mcu_error", self.handle_mcu_error)
-    
+
+        # Icon finder feature
+        self.gcode.register_command("ENDER_SE_DISPLAY_ICON_FINDER", self.cmd_IconFinder, desc="Icon Finder")
+
         self.serial_bridge = E3V3SEPrinterSerialBridge(self.config)
 
         self.serial_bridge.register_callback(
@@ -608,7 +622,7 @@ class E3v3seDisplay:
             self.encoder_state = self.ENCODER_DIFF_FAST_CW
 
         self.encoder_has_data()
-        
+
     def get_encoder_state(self):
         last_state = self.encoder_state
         self.encoder_state = self.ENCODER_DIFF_NO
@@ -617,6 +631,12 @@ class E3v3seDisplay:
     def _handle_serial_bridge_response(self, data):
         byte_debug = ' '.join(['0x{:02x}'.format(byte) for byte in data])
         self.log("Received message: " + byte_debug)
+
+    def cmd_IconFinder(self, gcmd):
+        self.checkkey = self.IconFinder
+        self.select_icon_finder.reset()
+        self.Clear_Screen()
+        self.Draw_IconFinder()
 
     def send_text(self, text):
         self.serial_bridge.send_text(text)
@@ -797,29 +817,23 @@ class E3v3seDisplay:
                     self.Redraw_SD_List()
             else:
                 if self.pd.selectFile(self.select_file.now - 1):
-                    # Reset highlight for next entry
-
-                    # // Start choice and print SD file
-                    self.pd.HMI_flag.heat_flag = True
-                    self.pd.HMI_flag.print_finish = False
-                    self.pd.HMI_ValueStruct.show_mode = 0
-
-                    self.pd.openAndPrintFile(self.pd.fl[self.select_file.now - 1])
+                    self.pd.openFile(self.pd.fl[self.select_file.now - 1])
 
                     self.select_print.reset()
                     self.select_file.reset()
 
-                    self.Goto_PrintProcess()
+                    self.checkkey = self.print_preview
+                    self.Draw_Print_Preview()
                 else:
                     self.Redraw_SD_List()
-                    
+
     def HMI_Misc(self):
         encoder_state = self.get_encoder_state()
         if encoder_state == self.ENCODER_DIFF_NO:
             return
 
         custom_macro_count = len(self.custom_macros)
-        
+
         if (encoder_state == self.ENCODER_DIFF_CW or encoder_state == self.ENCODER_DIFF_FAST_CW) and custom_macro_count:
             if self.select_misc.inc(1 + custom_macro_count):
                 index = self.select_misc.now - 1 # -1 for "Back"
@@ -850,14 +864,14 @@ class E3v3seDisplay:
             else:
                 macro = self.custom_macros[self.select_misc.now - 1]
                 self.log("Running custom macro '%s'" % macro["id"])
-                
+
                 try:
                     self.gcode.run_script_from_command(macro["gcode"])
                 except Exception as e:
                     self.error("Error running custom macro '%s': %s" % (macro["id"], e))
                     self.gcode.respond_info("Error running custom macro '%s': %s" % (macro["id"], e))
                     self.show_popup("Error: %s" % e)
-                
+
     def HMI_Prepare(self):
         """
         This function handles the logic for scrolling through the prepare menu options,
@@ -1147,6 +1161,30 @@ class E3v3seDisplay:
                 self.checkkey = self.Print_window
                 self.Popup_window_PauseOrStop()
 
+    def HMI_PrintPreview(self):
+        encoder_state = self.get_encoder_state()
+        if encoder_state == self.ENCODER_DIFF_NO:
+            return
+        elif encoder_state == self.ENCODER_DIFF_CW or encoder_state == self.ENCODER_DIFF_FAST_CW:
+            self.select_cancel.set(1)
+            self.select_confirm.reset()
+            self.Draw_Print_Confirmation_Buttons()
+        elif encoder_state == self.ENCODER_DIFF_CCW or encoder_state == self.ENCODER_DIFF_FAST_CCW:
+            self.select_confirm.set(1)
+            self.select_cancel.reset()
+            self.Draw_Print_Confirmation_Buttons()
+        elif encoder_state == self.ENCODER_DIFF_ENTER:
+            if self.select_confirm.now:
+                self.pd.HMI_flag.heat_flag = True
+                self.pd.HMI_flag.print_finish = False
+                self.pd.HMI_ValueStruct.show_mode = 0
+
+                self.pd.printSelectedFile()
+                self.Goto_PrintProcess()
+            else:
+                self.pd.selectedFile = None
+                self.checkkey = self.SelectFile
+                self.Draw_Print_File_Menu()
     def HMI_ManualProbe(self):
         encoder_state = self.get_encoder_state()
         if encoder_state == self.ENCODER_DIFF_NO or self.manual_probe == None:
@@ -1158,7 +1196,7 @@ class E3v3seDisplay:
         max_z = self.stepper_z.getfloat("position_max", self.pd.Z_MAX_POS, note_valid=False)
         update = False
         error = False
-        
+
         if encoder_state == self.ENCODER_DIFF_CW or encoder_state == self.ENCODER_DIFF_FAST_CW:
             if math.floor(current_pos - step) <= min_z:
                 self.error(f"Ignoring move '{current_pos - step}' as it is lower than Z limit '{min_z}'!")
@@ -1188,7 +1226,7 @@ class E3v3seDisplay:
         encoder_state = self.get_encoder_state()
         if encoder_state == self.ENCODER_DIFF_NO:
             return
-    
+
         if encoder_state == self.ENCODER_DIFF_ENTER:
             self.checkkey = self.popup_caller
             if self.popup_caller == self.Motion:
@@ -1207,8 +1245,33 @@ class E3v3seDisplay:
                 self.Draw_Tune_Menu()
             else:
                 self.Goto_MainMenu()
-                
+
             self.popup_caller = None
+
+    def HMI_IconFinder(self):
+        encoder_state = self.get_encoder_state()
+        if encoder_state == self.ENCODER_DIFF_NO:
+            return
+        
+        updated = False
+        if encoder_state == self.ENCODER_DIFF_ENTER:
+            self.Goto_MainMenu()
+        elif encoder_state == self.ENCODER_DIFF_CW or encoder_state == self.ENCODER_DIFF_FAST_CW:
+            self.select_icon_finder.inc(255)
+            updated = True
+        elif encoder_state == self.ENCODER_DIFF_CCW or encoder_state == self.ENCODER_DIFF_FAST_CCW:
+            self.select_icon_finder.dec()
+            updated = True
+
+        if updated:
+            self.lcd.draw_rectangle(
+                1,
+                self.color_background_black,
+                0, self.HEADER_HEIGHT,
+                self.lcd.screen_width,
+                self.lcd.screen_height - self.MENU_CHR_W - 15
+            )
+            self.Draw_IconFinder()
 
     # Pause and Stop window */
     def HMI_PauseOrStop(self):
@@ -1458,7 +1521,7 @@ class E3v3seDisplay:
         Handles the X axis move logic based on the encoder input.
         """
         encoder_state = self.get_encoder_state()
-        
+
         if encoder_state == self.ENCODER_DIFF_NO:
             return
         elif encoder_state == self.ENCODER_DIFF_ENTER:
@@ -1526,7 +1589,7 @@ class E3v3seDisplay:
         Handles the Y axis move logic based on the encoder input.
         """
         encoder_state = self.get_encoder_state()
-        
+
         if encoder_state == self.ENCODER_DIFF_NO:
             return
         elif encoder_state == self.ENCODER_DIFF_ENTER:
@@ -1594,7 +1657,7 @@ class E3v3seDisplay:
         Handles the Z axis move logic based on the encoder input.
         """
         encoder_state = self.get_encoder_state()
-            
+
         if encoder_state == self.ENCODER_DIFF_NO:
             return
         elif encoder_state == self.ENCODER_DIFF_ENTER:
@@ -1662,7 +1725,7 @@ class E3v3seDisplay:
         """
         self.pd.last_E_scale = 0
         encoder_state = self.get_encoder_state()
-        
+
         if encoder_state == self.ENCODER_DIFF_NO:
             return
 
@@ -2773,6 +2836,33 @@ class E3v3seDisplay:
             self.HEADER_HEIGHT + 130,
         )
 
+    def Draw_Print_Confirmation_Buttons(self):
+        if self.select_confirm.now:
+            c1 = self.color_white
+            c2 = self.color_popup_background
+        elif self.select_cancel.now == 1:
+            c1 = self.color_popup_background
+            c2 = self.color_white
+        else:
+            c1 = self.color_popup_background
+            c2 = self.color_popup_background
+        self.lcd.draw_rectangle(1, c1, 12, 225, 97, 260)
+        self.lcd.draw_rectangle(1, c2, 136, 225, 221, 260)
+        self.lcd.draw_icon(
+            True,
+            self.selected_language,
+            self.icon_confirm_button,
+            14,
+            227
+        )
+        self.lcd.draw_icon(
+            True,
+            self.selected_language,
+            self.icon_cancel_button,
+            138,
+            227
+        )          
+
     def Draw_Printing_Screen(self):
         # Tune
         self.lcd.draw_icon(True, self.ICON, self.icon_tune, 12, 191)
@@ -2874,6 +2964,88 @@ class E3v3seDisplay:
             (remain_time % 3600) / 60,
         )
 
+    def Draw_Print_Preview(self):
+        self.Clear_Main_Window()
+
+        
+
+        self.lcd.draw_string_centered(
+            False,
+            self.lcd.font_8x8,
+            self.color_white,
+            self.color_background_black,
+            self.MENU_CHR_W,
+            self.MENU_CHR_W,
+            self.lcd.screen_width / 2,
+            self.HEADER_HEIGHT / 2,
+            self.pd.selectedFile.split('/')[-1][:28]
+        )
+
+        self.lcd.draw_icon(   # Draw preview image
+            False,
+            self.selected_language,
+            self.icon_preview_placeholder,
+            self.lcd.screen_width / 2 - 48,
+            30
+        )
+
+        self.lcd.draw_icon(
+            False,
+            self.selected_language,
+            self.icon_TEXT_estimated_time,
+            12, 134
+        )
+        self.lcd.draw_icon(
+            False,
+            self.selected_language,
+            self.icon_TEXT_filament_used,
+            12, 159
+        )
+        self.lcd.draw_icon(
+            False,
+            self.selected_language,
+            self.icon_TEXT_layer_height,
+            12, 184
+        )
+
+        # Show print information
+        self.lcd.draw_string(
+            False,
+            self.lcd.font_8x16,
+            self.color_white,
+            self.color_background_black,
+            self.lcd.screen_width - 80 if self.pd.metadata['estimated_time'] else 215,
+            134,
+            self.pd.metadata['estimated_time'] if self.pd.metadata['estimated_time'] else "N/A"
+        )
+
+        self.lcd.draw_string(
+            False,
+            self.lcd.font_8x16,
+            self.color_white,
+            self.color_background_black,
+            self.lcd.screen_width - 80 if self.pd.metadata['filament_used'] else 215,
+            159,
+            self.pd.metadata['filament_used'] if self.pd.metadata['filament_used'] else "N/A"
+        )
+
+        self.lcd.draw_string(
+            False,
+            self.lcd.font_8x16,
+            self.color_white,
+            self.color_background_black,
+            self.lcd.screen_width - 80 if self.pd.metadata['layer_height'] else 215,
+            184,
+            self.pd.metadata['layer_height'] if self.pd.metadata['layer_height'] else 'N/A'
+        )
+
+        self.select_confirm.set(1)
+        self.select_cancel.reset()
+
+        self.Draw_Print_Confirmation_Buttons()
+
+        self.Draw_Status_Area()
+
     def Draw_Print_File_Menu(self):
         self.Clear_Title_Bar()
         # Draw "File Selection" on header
@@ -2969,12 +3141,12 @@ class E3v3seDisplay:
             self.HEADER_HEIGHT / 2,
             "Miscellaneous"
         )
-        
+
         self.select_misc.reset()
         self.index_misc = self.MROWS
         self.Clear_Menu_Area() # Leave title bar unchanged, clear only middle of screen
         self.Draw_Back_First()
-        
+
         custom_macro_count = len(self.custom_macros)
         if custom_macro_count > 0:
             if custom_macro_count > self.MROWS:
@@ -3584,6 +3756,53 @@ class E3v3seDisplay:
                 "Out of range!"
             )
 
+    def Draw_IconFinder(self):
+        # Draw header
+        self.lcd.draw_string_centered(
+            False,
+            self.lcd.font_8x8,
+            self.color_white,
+            self.color_background_black,
+            self.MENU_CHR_W,
+            self.MENU_CHR_W,
+            self.lcd.screen_width / 2,
+            self.HEADER_HEIGHT / 2,
+            f"Icon finder"
+        )
+
+        self.lcd.draw_icon(
+            True,
+            self.ICON,
+            self.select_icon_finder.now,
+            self.lcd.screen_width / 2 - 16,
+            self.lcd.screen_height / 2 - 16
+        )
+
+        self.lcd.draw_string_centered(
+            False,
+            self.lcd.font_8x8,
+            self.color_yellow,
+            self.color_background_black,
+            self.MENU_CHR_W,
+            0,
+            self.lcd.screen_width / 2,
+            self.lcd.screen_height - (self.MENU_CHR_W + 15) * 2,
+            "Icon %i" % self.select_icon_finder.now
+        )
+
+        # Draw footer
+        self.lcd.draw_string_centered(
+            False,
+            self.lcd.font_8x8,
+            self.color_white,
+            self.color_background_black,
+            self.MENU_CHR_W,
+            0,
+            self.lcd.screen_width / 2,
+            self.lcd.screen_height - self.MENU_CHR_W - 15,
+            "Press to exit"
+        )
+
     def Goto_MainMenu(self):
         self.checkkey = self.MainMenu
         self.Clear_Screen()
@@ -3806,27 +4025,27 @@ class E3v3seDisplay:
         try:
             if not message or len(message) == 0:
                 return
-            
+
             self.time_since_movement = 0
-            if self.checkkey != self.MessagePopup: 
+            if self.checkkey != self.MessagePopup:
                 self.popup_caller = self.checkkey
             self.checkkey = self.MessagePopup
-            
+
             # Given the message length, split it into multiple lines
             padding = 15
             max_line = int((self.lcd.screen_width - padding * 4) / self.MENU_CHR_W)
             lines = textwrap.wrap(message, width=max_line)
-            
+
             # Calculate sizing
             line_height = 18
             button_height = 31
             height = line_height * len(lines) + button_height + padding * 3
             y = (self.lcd.screen_height - self.HEADER_HEIGHT) / 2 - height / 2 + self.HEADER_HEIGHT
-            
+
             # Draw the outline and fill
             self.lcd.draw_rectangle(1, self.color_popup_background, padding, y, self.lcd.screen_width - padding, y + height)
             self.lcd.draw_rectangle(0, self.color_white, padding, y, self.lcd.screen_width - padding, y + height)
-            
+
             # Draw each line
             y += padding
             for line in lines:
@@ -4164,7 +4383,7 @@ class E3v3seDisplay:
         if self.is_manual_probe_active():
             if self.checkkey != self.ManualProbeProcess:
                 self.Goto_ManualProbe_Menu()
-                
+
             # Ensure the status area won't redraw
             update = False
         elif self.checkkey == self.ManualProbeProcess:
@@ -4206,9 +4425,9 @@ class E3v3seDisplay:
         if self.pd.HMI_flag.home_flag:
             if self.pd.ishomed():
                 self.CompletedHoming()
-        
+
         # If not in the following, draw the status area
-        status_area_blocklist = [self.MainMenu, self.MessagePopup, self.Misc, self.ManualProbeProcess]
+        status_area_blocklist = [self.MainMenu, self.MessagePopup, self.Misc, self.ManualProbeProcess, self.IconFinder]
         if update and self.checkkey not in status_area_blocklist:
             self.Draw_Status_Area(update)
 
@@ -4224,7 +4443,7 @@ class E3v3seDisplay:
         elif (self.time_since_movement < self.display_dim_timeout) & (self.is_dimmed):
             self.lcd.set_backlight_brightness(40)
             self.is_dimmed = False
-        
+
         return eventtime + self._update_interval
 
     def encoder_has_data(self):
@@ -4296,7 +4515,11 @@ class E3v3seDisplay:
             self.HMI_Misc()
         elif self.checkkey == self.MessagePopup:
             self.HMI_MessagePopup()
-            
+        elif self.checkkey == self.IconFinder:
+            self.HMI_IconFinder()
+        elif self.checkkey == self.print_preview:
+            self.HMI_PrintPreview()
+
         self.time_since_movement = 0
 
     def log(self, msg, *args, **kwargs):
