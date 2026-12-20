@@ -4,9 +4,11 @@
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 from os import remove
+import logging
 import time
 import mcu
 import math
+from .filter import RCTFilter, RCLFilter
 
 class HX711S:
     def __init__(self, config):
@@ -59,7 +61,6 @@ class HX711S:
             self.mcu.add_config_cmd("add_hx711s oid=%d index=%d clk_pin=%s sdo_pin=%s" % (self.oid, i, clk_pin_params['pin'], sdo_pin_params['pin']))
         # self.query_cmd = self.mcu.lookup_command("query_hx711s oid=%c times_read=%hu is_ck_con=%c", cq=None)
         self.query_cmd = self.mcu.lookup_command("query_hx711s oid=%c times_read=%hu", cq=None)
-        self.filter = self.printer.lookup_object('filter')
         self.mcu_freq = self.mcu.get_constant_float('CLOCK_FREQ')
         pass
 
@@ -75,8 +76,7 @@ class HX711S:
         pass
 
     def _handle_debug_hx711s(self, params):
-        self.printer.lookup_object('prtouch').pnt_msg(str(params))
-        pass
+        logging.info("hx711s: %s", params)
 
     def _handle_shutdown(self):
         self.is_shutdown = True
@@ -171,8 +171,8 @@ class HX711S:
                 del vals[j][vals[j].index(max(vals[j]))]
                 del vals[j][vals[j].index(max(vals[j]))]
             rvs = [[], [], [], []]
-            tf = self.filter.get_tft()
-            lf = self.filter.get_lft(0.5)
+            tf = RCTFilter()
+            lf = RCLFilter(0.5)
             for j in range(self.s_count):
                 vals[j] = tf.ftr_val(vals[j])
                 vals[j] = lf.ftr_val(vals[j])
@@ -180,7 +180,8 @@ class HX711S:
                 rvs[j].append(sum(vals[j]) / len(vals[j]))
                 rvs[j].append(max(vals[j]))
                 avgs[j] = sum(vals[j]) / len(vals[j])
-                self.printer.lookup_object('prtouch').pnt_msg('READ_BASE ch=%d min=%.2f avg=%.2f max=%.2f' % (j, rvs[j][-3], avgs[j], rvs[j][-1]))
+                logging.info('READ_BASE ch=%d min=%.2f avg=%.2f max=%.2f',
+                             j, rvs[j][-3], avgs[j], rvs[j][-1])
             if reset_zero:
                 self.base_avgs = avgs
 

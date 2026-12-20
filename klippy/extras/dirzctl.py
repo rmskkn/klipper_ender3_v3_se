@@ -3,6 +3,7 @@
 # Copyright (C) 2018  Kevin O'Connor <kevin@koconnor.net>
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
+import logging
 import mcu
 import time
 
@@ -73,8 +74,7 @@ class DirZCtl:
         pass
 
     def _handle_debug_dirzctl(self, params):
-        self.printer.lookup_object('prtouch').pnt_msg(str(params))
-        pass
+        logging.info("dirzctl: %s", params)
 
     def _handle_result_dirzctl(self, params):
         self.all_params.append(params)
