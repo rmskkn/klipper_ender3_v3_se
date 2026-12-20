@@ -1,0 +1,303 @@
+# Simulated printer tests for klippy/extras/auto_z_offset.py
+#
+# A fake MCU streams HX711 readings at 80 Hz and moves Z like dirzctl.
+# The bed sits at a known height, so the tests can check the measured
+# contact against it.
+#
+# Run from the repository root:
+#   python3 -m unittest discover -s test/auto_z_offset
+#
+# This file may be distributed under the terms of the GNU GPLv3 license.
+import os, random, sys, unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..',
+                                'klippy'))
+from extras import auto_z_offset
+
+FREQ = 72000000.
+
+
+class CommandError(Exception):
+    pass
+
+
+class Sim:
+    """Shared clock plus the fake gauge and Z driver state."""
+    def __init__(self, bed_z=1.0, stiffness=40000., noise=30., seed=1):
+        self.t = 0.
+        self.bed_z = bed_z
+        self.stiffness = stiffness      # counts per mm of nozzle travel
+        self.noise = noise
+        self.rnd = random.Random(seed)
+        self.tool_z = 5.                # where the toolhead puts Z
+        self.dz = 0.                    # offset from direct Z moves
+        self.count_mm = 0.005
+        self.hx = None
+        self.dirz = None
+
+    def nozzle_z(self):
+        return self.tool_z + self.dz
+
+    def advance(self, t_end):
+        while self.t < t_end:
+            self.t = min(t_end, self.t + 0.0005)
+            self.dirz.update(self.t)
+            self.hx.update(self.t)
+
+
+class FakeMCU:
+    def get_constant_float(self, name):
+        return FREQ
+
+    def clock32_to_clock64(self, clock):
+        return clock
+
+
+class FakeHX711s:
+    def __init__(self, sim):
+        self.sim = sim
+        self.mcu = FakeMCU()
+        self.keep = 0
+        self.params = []
+        self.streaming = False
+        self.next_t = 0.
+
+    def query_start(self, keep, cycle_count, del_dirty=False, **kw):
+        if cycle_count:
+            self.keep = keep
+            self.params = []
+            self.streaming = True
+            self.next_t = self.sim.t + 1. / 80.
+        else:
+            self.streaming = False
+
+    def get_params(self):
+        return list(self.params), 0
+
+    def update(self, t):
+        while self.streaming and self.next_t <= t:
+            s = self.sim
+            press = max(0., s.bed_z - s.nozzle_z()) * s.stiffness
+            value = 1000000 + press + s.rnd.gauss(0., s.noise)
+            self.params.append({'nt': int(self.next_t * FREQ),
+                                'v0': int(value)})
+            del self.params[:-self.keep]
+            self.next_t += 1. / 80.
+
+
+class FakeStepper:
+    def __init__(self, sim):
+        self.sim = sim
+
+    def get_step_dist(self):
+        return self.sim.count_mm / 2.
+
+    def get_pulse_duration(self):
+        return 0.000002, True
+
+
+class FakeDirZCtl:
+    def __init__(self, sim):
+        self.sim = sim
+        self.mcu = FakeMCU()
+        self.steppers = [FakeStepper(sim)]
+        self.reports = []
+        self.active = False
+
+    def check_and_run(self, direct, step_us, step_cnt, wait_finish=True,
+                      is_ck_con=False):
+        if step_cnt == 0:
+            self.stop_req = True
+            return
+        self.reports = []
+        self.active = True
+        self.stop_req = False
+        self.up = direct == 1
+        self.period = step_us / 1000000.
+        self.total = step_cnt
+        self.done = 0
+        self.next_t = self.sim.t + self.period
+
+    def get_params(self):
+        return list(self.reports), 0
+
+    def update(self, t):
+        while self.active and self.next_t <= t:
+            self.done += 1
+            sign = 1. if self.up else -1.
+            self.sim.dz += sign * self.sim.count_mm
+            tick = int(self.next_t * FREQ)
+            if self.done == 1:
+                self.reports.append({'step': self.total - 1, 'tick': tick})
+            if self.done == self.total or self.stop_req:
+                self.reports.append({'step': self.total - self.done,
+                                     'tick': tick})
+                self.active = False
+            self.next_t += self.period
+
+
+class FakeReactor:
+    def __init__(self, sim):
+        self.sim = sim
+
+    def monotonic(self):
+        return self.sim.t
+
+    def pause(self, waketime):
+        self.sim.advance(waketime)
+        return waketime
+
+
+class FakeToolhead:
+    def __init__(self, sim):
+        self.sim = sim
+        self.pos = [0., 0., sim.tool_z, 0.]
+        self.cleared = None
+
+    def manual_move(self, coord, speed):
+        for i, c in enumerate(coord):
+            if c is not None:
+                self.pos[i] = c
+        self.sim.tool_z = self.pos[2]
+
+    def wait_moves(self):
+        pass
+
+    def get_position(self):
+        return list(self.pos)
+
+    def get_status(self, eventtime):
+        return {'homed_axes': "xyz"}
+
+    def get_kinematics(self):
+        return self
+
+    def clear_homing_state(self, axes):
+        self.cleared = axes
+
+
+class FakeHeater:
+    def __init__(self, target):
+        self.target = target
+        self.lowest = target
+
+    def get_temp(self, eventtime):
+        return 0., self.target
+
+
+class FakeHeaters:
+    def __init__(self):
+        self.heaters = {'extruder': FakeHeater(200.),
+                        'heater_bed': FakeHeater(60.)}
+
+    def get_all_heaters(self):
+        return list(self.heaters)
+
+    def lookup_heater(self, name):
+        return self.heaters[name]
+
+    def set_temperature(self, heater, temp, wait=False):
+        heater.target = temp
+        heater.lowest = min(heater.lowest, temp)
+
+
+class FakeGCode:
+    def __init__(self):
+        self.commands = {}
+        self.messages = []
+
+    def register_command(self, name, func, desc=None):
+        self.commands[name] = func
+
+    def respond_info(self, msg, log=True):
+        self.messages.append(msg)
+
+
+class FakePrinter:
+    command_error = CommandError
+
+    def __init__(self, sim):
+        self.reactor = FakeReactor(sim)
+        self.objects = {
+            'hx711s': FakeHX711s(sim), 'dirzctl': FakeDirZCtl(sim),
+            'toolhead': FakeToolhead(sim), 'heaters': FakeHeaters(),
+            'gcode': FakeGCode()}
+        sim.hx = self.objects['hx711s']
+        sim.dirz = self.objects['dirzctl']
+
+    def get_reactor(self):
+        return self.reactor
+
+    def lookup_object(self, name, default=None):
+        return self.objects.get(name, default)
+
+    def register_event_handler(self, event, callback):
+        pass
+
+
+class FakeConfig:
+    def __init__(self, printer, **values):
+        self.printer = printer
+        self.values = values
+
+    def get_printer(self):
+        return self.printer
+
+    def get_name(self):
+        return 'auto_z_offset'
+
+    def _get(self, name, default, **kw):
+        return self.values.get(name, default)
+    get = getint = getfloat = getboolean = _get
+
+    def getfloatlist(self, name, default, **kw):
+        return self.values.get(name, default)
+
+
+def make(**sim_args):
+    sim = Sim(**sim_args)
+    printer = FakePrinter(sim)
+    azo = auto_z_offset.AutoZOffset(FakeConfig(printer))
+    azo._handle_connect()
+    return sim, printer, azo
+
+
+class ProbePointTest(unittest.TestCase):
+    def test_finds_bed_and_returns(self):
+        for bed_z in (0.6, 1.0, 1.37):
+            sim, printer, azo = make(bed_z=bed_z, seed=int(bed_z * 100))
+            z = azo.probe_point([25., 28., 3.], 0.02, 2000, 10000)
+            self.assertLess(abs(z - bed_z), 0.03,
+                            "bed %.3f measured %.4f" % (bed_z, z))
+            self.assertAlmostEqual(sim.dz, 0., places=9)
+            self.assertAlmostEqual(sim.tool_z, 3.)
+
+    def test_heaters_off_then_restored(self):
+        sim, printer, azo = make()
+        azo.probe_point([25., 28., 3.], 0.02, 2000, 10000)
+        heaters = printer.objects['heaters'].heaters
+        self.assertEqual(heaters['extruder'].lowest, 0.)
+        self.assertEqual(heaters['extruder'].target, 200.)
+        self.assertEqual(heaters['heater_bed'].target, 60.)
+
+    def test_no_contact_raises_and_returns(self):
+        sim, printer, azo = make(bed_z=-20.)
+        with self.assertRaises(CommandError):
+            azo.probe_point([25., 28., 3.], 0.02, 2000, 10000)
+        self.assertAlmostEqual(sim.dz, 0., places=9)
+
+    def test_start_too_close_raises(self):
+        # Contact 0.5 mm below the start is before the window fills
+        sim, printer, azo = make(bed_z=2.5)
+        with self.assertRaises(CommandError):
+            azo.probe_point([25., 28., 3.], 0.02, 2000, 10000)
+        self.assertAlmostEqual(sim.dz, 0., places=9)
+
+    def test_probe_times_agree(self):
+        sim, printer, azo = make(bed_z=1.0)
+        z = azo.probe_times([0., 15., 3.], 3, 0.2, 0.03, 2000, 5000)
+        self.assertLess(abs(z - 1.0), 0.04)
+
+
+if __name__ == '__main__':
+    unittest.main()

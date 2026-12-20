@@ -90,6 +90,19 @@ class TriggerTest(unittest.TestCase):
             found = hit + 1 - len(window) + idx
             self.assertLessEqual(abs(found - contact), 3,
                                  "contact %d found %d" % (contact, found))
+            self.assertTrue(algo.contact_ok(len(window), idx))
+
+    def test_contact_rejected_when_ramp_fills_half(self):
+        # Contact 25 readings into the descent: the force already rises
+        # through the whole analysed half when the window fills
+        readings = descent(25, 200, 800.)
+        hit = first_trigger(readings)
+        window = readings[hit + 1 - algo.WINDOW:hit + 1]
+        self.assertFalse(algo.contact_ok(len(window),
+                                         algo.find_contact(window)))
+
+    def test_contact_rejected_on_short_window(self):
+        self.assertFalse(algo.contact_ok(40, 30))
 
 
 class HeightTest(unittest.TestCase):

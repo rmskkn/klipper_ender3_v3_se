@@ -110,6 +110,15 @@ def find_contact(window):
             best = i
     return max(0, PI_COUNT + best - pad)
 
+def contact_ok(window_len, index):
+    # Marlin documents ProbeAcq::outIndex as valid only inside
+    # (PI_COUNT*2/3, PI_COUNT-1) of the analysed half, but never checks
+    # it. A knee outside that range means the force already rose before
+    # the half started, or the window was not full.
+    half = index - (window_len - PI_COUNT)
+    return (window_len >= WINDOW
+            and PI_COUNT * 2. / 3. < half < PI_COUNT - 1)
+
 def heights_at(times, start_time, end_time, start_z, end_z):
     # Nozzle Z for each sample time of a constant speed descent.
     span = end_time - start_time
