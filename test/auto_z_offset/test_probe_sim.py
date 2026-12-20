@@ -8,7 +8,7 @@
 #   python3 -m unittest discover -s test/auto_z_offset
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
-import os, random, sys, unittest
+import collections, os, random, sys, unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..',
                                 'klippy'))
@@ -205,6 +205,7 @@ class FakeGCode:
     def __init__(self):
         self.commands = {}
         self.messages = []
+        self.scripts = []
 
     def register_command(self, name, func, desc=None):
         self.commands[name] = func
@@ -212,16 +213,77 @@ class FakeGCode:
     def respond_info(self, msg, log=True):
         self.messages.append(msg)
 
+    def run_script_from_command(self, script):
+        self.scripts.append(script)
+
+    def create_gcode_command(self, command, commandline, params):
+        return FakeGCmd(params)
+
+
+class FakeGCmd:
+    def __init__(self, params):
+        self.params = params
+        self.messages = []
+
+    def get_int(self, name, default, **kw):
+        return int(self.params.get(name, default))
+
+    def get_float(self, name, default, **kw):
+        return float(self.params.get(name, default))
+
+    def respond_info(self, msg, log=True):
+        self.messages.append(msg)
+
+
+ProbeResult = collections.namedtuple('probe_result', [
+    'bed_x', 'bed_y', 'bed_z', 'test_x', 'test_y', 'test_z'])
+
+
+class FakeProbe:
+    """Bed probe that triggers with the nozzle trigger_heights[i] above
+    the bed on its i-th touch (the last height repeats)."""
+    def __init__(self, sim, trigger_heights):
+        self.sim = sim
+        self.trigger_heights = list(trigger_heights)
+        self.touches = 0
+
+    def get_offsets(self, gcmd=None):
+        return -23., -14.5, 1.655
+
+    def start_probe_session(self, gcmd):
+        return self
+
+    def run_probe(self, gcmd):
+        i = min(self.touches, len(self.trigger_heights) - 1)
+        self.touches += 1
+        self.sim.tool_z = self.sim.bed_z + self.trigger_heights[i]
+
+    def pull_probed_results(self):
+        z = self.sim.tool_z
+        return [ProbeResult(0., 0., z - 1.655, 0., 0., z)]
+
+    def end_probe_session(self):
+        pass
+
+
+class FakeConfigfile:
+    def __init__(self):
+        self.saved = {}
+
+    def set(self, section, option, value):
+        self.saved[(section, option)] = value
+
 
 class FakePrinter:
     command_error = CommandError
 
-    def __init__(self, sim):
+    def __init__(self, sim, trigger_heights=(1.6,)):
         self.reactor = FakeReactor(sim)
         self.objects = {
             'hx711s': FakeHX711s(sim), 'dirzctl': FakeDirZCtl(sim),
             'toolhead': FakeToolhead(sim), 'heaters': FakeHeaters(),
-            'gcode': FakeGCode()}
+            'gcode': FakeGCode(), 'probe': FakeProbe(sim, trigger_heights),
+            'configfile': FakeConfigfile()}
         sim.hx = self.objects['hx711s']
         sim.dirz = self.objects['dirzctl']
 
@@ -254,9 +316,9 @@ class FakeConfig:
         return self.values.get(name, default)
 
 
-def make(**sim_args):
+def make(trigger_heights=(1.6,), **sim_args):
     sim = Sim(**sim_args)
-    printer = FakePrinter(sim)
+    printer = FakePrinter(sim, trigger_heights)
     azo = auto_z_offset.AutoZOffset(FakeConfig(printer))
     azo._handle_connect()
     return sim, printer, azo
@@ -297,6 +359,53 @@ class ProbePointTest(unittest.TestCase):
         sim, printer, azo = make(bed_z=1.0)
         z = azo.probe_times([0., 15., 3.], 3, 0.2, 0.03, 2000, 5000)
         self.assertLess(abs(z - 1.0), 0.04)
+
+
+class CalibrateTest(unittest.TestCase):
+    # offset = trigger height - thermal offset (0.05) + extra squish (0.02)
+    def test_offset_without_cleaning(self):
+        sim, printer, azo = make(trigger_heights=(1.6,), bed_z=0.8)
+        offset = azo.calibrate(clean=False)
+        self.assertLess(abs(offset - 1.57), 0.02, "offset %.4f" % offset)
+        self.assertEqual(azo.get_status(0.)['state'], 'done')
+        self.assertAlmostEqual(sim.dz, 0., places=9)
+
+    def test_outlier_replaced(self):
+        sim, printer, azo = make(trigger_heights=(1.6, 2.0, 1.61), bed_z=0.8)
+        offset = azo.calibrate(clean=False)
+        self.assertLess(abs(offset - 1.575), 0.02, "offset %.4f" % offset)
+
+    def test_no_agreement_fails(self):
+        sim, printer, azo = make(trigger_heights=(1.0, 1.5, 2.0, 2.5, 3.0))
+        with self.assertRaises(CommandError):
+            azo.calibrate(clean=False)
+        self.assertEqual(azo.get_status(0.)['state'], 'failed')
+
+    def test_out_of_range_fails(self):
+        sim, printer, azo = make(trigger_heights=(6.0,))
+        with self.assertRaises(CommandError):
+            azo.calibrate(clean=False)
+
+    def test_cleaning_restores_filament_and_cools(self):
+        sim, printer, azo = make(bed_z=0.8)
+        azo.calibrate(clean=True)
+        toolhead = printer.objects['toolhead']
+        self.assertAlmostEqual(toolhead.pos[3], 0.)
+        self.assertIn("G28 Z", printer.objects['gcode'].scripts)
+        heaters = printer.objects['heaters'].heaters
+        self.assertEqual(heaters['extruder'].target, 140.)
+
+    def test_command_saves_and_applies(self):
+        sim, printer, azo = make(bed_z=0.8)
+        gcmd = FakeGCmd({'CLEAN_NOZZLE': 0})
+        azo.cmd_AUTO_Z_OFFSET(gcmd)
+        saved = printer.objects['configfile'].saved[('bltouch', 'z_offset')]
+        self.assertLess(abs(float(saved) - 1.57), 0.02)
+        applied = [s for s in printer.objects['gcode'].scripts
+                   if s.startswith("SET_GCODE_OFFSET")]
+        self.assertEqual(len(applied), 1)
+        z = float(applied[0].split()[1][2:])
+        self.assertAlmostEqual(z, 1.655 - float(saved), places=3)
 
 
 if __name__ == '__main__':

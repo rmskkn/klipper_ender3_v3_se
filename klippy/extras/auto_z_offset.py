@@ -150,6 +150,27 @@ class AutoZOffset:
         self.probe_step = config.getfloat('probe_step', 0.02, above=0.)
         self.max_travel = config.getfloat('max_travel', 10., above=0.)
         self.shake_count = config.getint('shake_count', 20, minval=0)
+        # Offset calculation (Hight_One, Multiple_Hight, M8015)
+        self.probe_section = config.get('probe_section', 'bltouch')
+        self.horizontal_move_z = config.getfloat('horizontal_move_z', 5.,
+                                                 above=0.)
+        self.tolerance = config.getfloat('tolerance', 0.05, above=0.)
+        self.thermal_offset = config.getfloat('nozzle_thermal_offset', 0.05)
+        self.extra_squish = config.getfloat('extra_squish', 0.02)
+        self.min_z_offset = config.getfloat('min_z_offset', 0.)
+        self.max_z_offset = config.getfloat('max_z_offset', 5.,
+                                            above=self.min_z_offset)
+        # Nozzle cleaning on the bed (clearByBed)
+        self.clean_start = config.getfloatlist('clean_start', (0., 15.),
+                                               count=2)
+        self.clean_end = config.getfloatlist('clean_end', (0., 60.), count=2)
+        self.clean_temp = config.getfloat('clean_temp', 200., above=0.)
+        self.clean_bed_temp = config.getfloat('clean_bed_temp', 65., minval=0.)
+        self.done_temp = config.getfloat('done_temp', 140., minval=0.)
+        self.retract = config.getfloat('retract', 50., minval=0.)
+        self.retract_speed = config.getfloat('retract_speed', 4., above=0.)
+        self.state = 'idle'
+        self.last_z_offset = None
         self.last_contact_z = None
         self.sensor = PressSensor(self.printer)
         self.z = DirectZ(self.printer)
@@ -162,6 +183,9 @@ class AutoZOffset:
         self.gcode.register_command('AUTO_Z_OFFSET_PROBE',
                                     self.cmd_AUTO_Z_OFFSET_PROBE,
                                     desc=self.cmd_AUTO_Z_OFFSET_PROBE_help)
+        self.gcode.register_command('AUTO_Z_OFFSET',
+                                    self.cmd_AUTO_Z_OFFSET,
+                                    desc=self.cmd_AUTO_Z_OFFSET_help)
 
     def _handle_connect(self):
         self.sensor.setup()
@@ -262,6 +286,139 @@ class AutoZOffset:
             lambda: self.probe_point(pos, step_mm, min_hold, max_hold),
             max_times, max_err)
 
+    def _set_state(self, state):
+        self.state = state
+        logging.info("auto_z_offset: %s", state)
+
+    def _set_temps(self, hotend, bed, wait):
+        pheaters = self.printer.lookup_object('heaters')
+        heaters = [(pheaters.lookup_heater(name), temp)
+                   for name, temp in (('extruder', hotend),
+                                      ('heater_bed', bed))
+                   if temp is not None]
+        for heater, temp in heaters:
+            pheaters.set_temperature(heater, temp)
+        if wait:
+            for heater, temp in heaters:
+                pheaters.set_temperature(heater, temp, True)
+
+    def _set_fan(self, on):
+        if self.printer.lookup_object('fan', None) is not None:
+            self.gcode.run_script_from_command("M106 S255" if on else "M107")
+
+    def _extrude(self, distance):
+        # In_out_feedtock_level: move the filament without printing
+        toolhead = self.printer.lookup_object('toolhead')
+        pos = toolhead.get_position()
+        pos[3] += distance
+        self._move(pos, self.retract_speed)
+
+    def clean_nozzle(self):
+        # clearByBed: heat up, pull the filament back, then drag the
+        # nozzle along the bed 0.1 mm below the touch height to wipe off
+        # what hangs on it
+        sx, sy = self.clean_start
+        ex, ey = self.clean_end
+        self._move([None, None, self.horizontal_move_z], self.lift_speed)
+        self._move([sx, sy - 10., None], self.speed)
+        self._set_state('heating')
+        self._set_temps(self.clean_temp, self.clean_bed_temp, True)
+        self._set_state('cleaning')
+        if self.retract:
+            self._extrude(-self.retract)
+        start = [sx, sy, self.horizontal_move_z]
+        end = [ex, ey, self.horizontal_move_z]
+        z0 = self.probe_times(start, 3, 0.2, 0.03, self.min_hold,
+                              self.max_hold // 2)
+        z1 = self.probe_times(end, 3, 0.2, 0.03, self.min_hold,
+                              self.max_hold // 2)
+        self._move([sx, sy + 3., z0], self.speed)
+        self._move([ex, ey - 3., z1 - 0.1], 5.)
+        self._move([ex - 10., ey - 10., z1 - 0.1], 5.)
+        self.gcode.run_script_from_command("G28 Z")
+
+    def probe_touch(self, x, y):
+        # probeByTouch: toolhead Z where the bed probe triggers over (x, y)
+        probe = self.printer.lookup_object('probe')
+        px, py = probe.get_offsets()[:2]
+        self.shake_z(self.shake_count)
+        self._move([None, None, self.horizontal_move_z], self.lift_speed)
+        self._move([x - px, y - py, None], self.speed)
+        gcmd = self.gcode.create_gcode_command("PROBE", "PROBE",
+                                               {'SAMPLES': '1'})
+        session = probe.start_probe_session(gcmd)
+        try:
+            session.run_probe(gcmd)
+            result = session.pull_probed_results()[0]
+        finally:
+            session.end_probe_session()
+        return result.test_z
+
+    def height_one(self, attempt):
+        # Hight_One: the probe z_offset from one bed probe touch and the
+        # median of three nozzle touches at the same point.
+        x = self.sensor_x
+        y = self.sensor_y + algo.ATTEMPT_Y_SHIFTS[attempt]
+        self._set_state('measuring')
+        z_touch = self.probe_touch(x, y)
+        # probe_point() needs a full window of readings before the contact.
+        # Marlin started at z_touch, which fails when the probe triggers
+        # less than 1.28 mm above the bed, so start one window higher.
+        start_z = z_touch + algo.WINDOW * self.probe_step
+        presses = [self.probe_point([x, y, start_z], self.probe_step,
+                                    self.min_hold, self.max_hold)
+                   for i in range(3)]
+        z_press = algo.median(presses) + self.thermal_offset
+        offset = z_touch - z_press
+        self.gcode.respond_info(
+            "auto_z_offset: attempt %d at y=%.1f: probe z=%.4f nozzle z=%s"
+            " offset=%.4f" % (attempt + 1, y, z_touch,
+                              ",".join(["%.4f" % z for z in presses]),
+                              offset))
+        self._move([None, None, self.horizontal_move_z], self.lift_speed)
+        if attempt < 2:
+            self.gcode.run_script_from_command("G28")
+        return offset
+
+    def calibrate(self, clean):
+        # getZOffset() and M8015: optional nozzle cleaning, then probe
+        # pairs until two offsets agree. Returns the probe z_offset.
+        try:
+            self._set_state('homing')
+            self.gcode.run_script_from_command("G28")
+            retracted = False
+            try:
+                if clean:
+                    self.clean_nozzle()
+                    retracted = self.retract > 0.
+                offset = algo.pick_agreeing(self.height_one, self.tolerance)
+            finally:
+                if retracted:
+                    self._extrude(self.retract)
+                if clean:
+                    self._set_fan(True)
+                    self._set_temps(self.done_temp, None, True)
+                    self._set_fan(False)
+            if offset is None:
+                raise self.printer.command_error(
+                    "auto_z_offset: no two results agree within %.3f mm"
+                    % self.tolerance)
+            offset += self.extra_squish
+            if not self.min_z_offset <= offset <= self.max_z_offset:
+                raise self.printer.command_error(
+                    "auto_z_offset: z_offset %.3f outside %.3f..%.3f"
+                    % (offset, self.min_z_offset, self.max_z_offset))
+        except:
+            self._set_state('failed')
+            raise
+        self.last_z_offset = offset
+        self._set_state('done')
+        return offset
+
+    def get_status(self, eventtime):
+        return {'state': self.state, 'z_offset': self.last_z_offset,
+                'contact_z': self.last_contact_z}
+
     cmd_AUTO_Z_OFFSET_READ_help = "Read the bed strain gauge"
     def cmd_AUTO_Z_OFFSET_READ(self, gcmd):
         # G212 H: print raw readings, then the rest level and its health
@@ -293,6 +450,26 @@ class AutoZOffset:
         z = self.probe_point(pos, step, min_hold, max_hold)
         gcmd.respond_info("auto_z_offset: nozzle touches at x=%.3f y=%.3f"
                           " z=%.4f" % (pos[0], pos[1], z))
+
+    cmd_AUTO_Z_OFFSET_help = "Measure the probe z_offset with the gauge"
+    def cmd_AUTO_Z_OFFSET(self, gcmd):
+        # M8015. APPLY=1 sets a gcode offset so the new value takes effect
+        # before SAVE_CONFIG and the restart.
+        clean = gcmd.get_int('CLEAN_NOZZLE', 1, minval=0, maxval=1)
+        apply = gcmd.get_int('APPLY', 1, minval=0, maxval=1)
+        offset = self.calibrate(clean)
+        self.gcode.run_script_from_command("G28")
+        configfile = self.printer.lookup_object('configfile')
+        configfile.set(self.probe_section, 'z_offset', "%.3f" % (offset,))
+        gcmd.respond_info(
+            "%s: z_offset: %.3f\n"
+            "The SAVE_CONFIG command will update the printer config file\n"
+            "with the above and restart the printer."
+            % (self.probe_section, offset))
+        if apply:
+            current = self.printer.lookup_object('probe').get_offsets()[2]
+            self.gcode.run_script_from_command(
+                "SET_GCODE_OFFSET Z=%.3f MOVE=0" % (current - offset,))
 
 
 def load_config(config):
