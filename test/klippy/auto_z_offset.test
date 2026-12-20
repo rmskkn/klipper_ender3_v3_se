@@ -1,0 +1,8 @@
+# Test case for auto_z_offset. Batch mode gets no gauge readings, so
+# this checks that the config loads next to bltouch, hx711s and dirzctl.
+CONFIG auto_z_offset.cfg
+DICTIONARY stm32f103-e3v3se-display.dict
+
+G28
+G1 Z5 X25 Y28 F6000
+PROBE
