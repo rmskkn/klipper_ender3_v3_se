@@ -164,8 +164,9 @@ class AutoZOffset:
         self.clean_start = config.getfloatlist('clean_start', (0., 15.),
                                                count=2)
         self.clean_end = config.getfloatlist('clean_end', (0., 60.), count=2)
-        self.clean_temp = config.getfloat('clean_temp', 200., above=0.)
-        # Marlin always measures on a bed heated to 65 C
+        # Marlin always measures with the nozzle at 200 C, the filament
+        # pulled back, and the bed at 65 C
+        self.nozzle_temp = config.getfloat('nozzle_temp', 200., minval=0.)
         self.bed_temp = config.getfloat('bed_temp', 65., minval=0.)
         self.done_temp = config.getfloat('done_temp', 140., minval=0.)
         self.retract = config.getfloat('retract', 50., minval=0.)
@@ -342,19 +343,27 @@ class AutoZOffset:
         pos[3] += distance
         self._move(pos, self.retract_speed)
 
-    def clean_nozzle(self, bed_temp):
-        # clearByBed: heat up, pull the filament back, then drag the
-        # nozzle along the bed 0.1 mm below the touch height to wipe off
-        # what hangs on it
+    def prepare_nozzle(self, bed_temp):
+        # The start of clearByBed, run for every measurement: heat the
+        # nozzle and the bed off the wipe line and pull the filament back
+        # so nothing oozes onto the bed during the touches. Returns True
+        # when it retracted.
         sx, sy = self.clean_start
-        ex, ey = self.clean_end
         self._move([None, None, self.horizontal_move_z], self.lift_speed)
         self._move([sx, sy - 10., None], self.speed)
         self._set_state('heating')
-        self._set_temps(self.clean_temp, bed_temp, True)
+        self._set_temps(self.nozzle_temp or None, bed_temp, True)
+        if not self.nozzle_temp or not self.retract:
+            return False
+        self._extrude(-self.retract)
+        return True
+
+    def clean_nozzle(self):
+        # The rest of clearByBed: drag the nozzle along the bed 0.1 mm
+        # below the touch height to wipe off what hangs on it
+        sx, sy = self.clean_start
+        ex, ey = self.clean_end
         self._set_state('cleaning')
-        if self.retract:
-            self._extrude(-self.retract)
         start = [sx, sy, self.horizontal_move_z]
         end = [ex, ey, self.horizontal_move_z]
         z0 = self.probe_times(start, 3, 0.2, 0.03, self.min_hold,
@@ -410,9 +419,10 @@ class AutoZOffset:
         return offset
 
     def calibrate(self, clean, bed_temp=None):
-        # getZOffset() and M8015: heat the bed, optionally clean the
-        # nozzle, then probe pairs until two offsets agree. Returns the
-        # probe z_offset. bed_temp 0 leaves the bed as it is.
+        # getZOffset() and M8015: heat the nozzle and the bed, pull the
+        # filament back, optionally wipe the nozzle, then probe pairs
+        # until two offsets agree. Returns the probe z_offset. bed_temp 0
+        # leaves the bed as it is.
         if bed_temp is None:
             bed_temp = self.bed_temp
         bed_temp = bed_temp or None
@@ -422,17 +432,14 @@ class AutoZOffset:
             self.gcode.run_script_from_command("G28")
             retracted = False
             try:
+                retracted = self.prepare_nozzle(bed_temp)
                 if clean:
-                    self.clean_nozzle(bed_temp)
-                    retracted = self.retract > 0.
-                elif bed_temp:
-                    self._set_state('heating')
-                    self._set_temps(None, bed_temp, True)
+                    self.clean_nozzle()
                 offset = algo.pick_agreeing(self.height_one, self.tolerance)
             finally:
                 if retracted:
                     self._extrude(self.retract)
-                if clean:
+                if self.nozzle_temp:
                     self._set_fan(True)
                     self._set_temps(self.done_temp, None, True)
                     self._set_fan(False)

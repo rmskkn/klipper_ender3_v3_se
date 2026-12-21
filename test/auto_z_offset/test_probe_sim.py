@@ -275,7 +275,10 @@ class FakeProbe:
         self.trigger_heights = list(trigger_heights)
         self.touches = 0
         self.heaters = None             # FakeHeaters.heaters, set by printer
+        self.toolhead = None            # set by printer
         self.bed_at_touch = []          # bed target at each probe touch
+        self.nozzle_at_touch = []       # hotend target at each probe touch
+        self.e_at_touch = []            # extruder position at each touch
 
     def get_offsets(self, gcmd=None):
         return -23., -14.5, 1.655
@@ -285,6 +288,8 @@ class FakeProbe:
 
     def run_probe(self, gcmd):
         self.bed_at_touch.append(self.heaters['heater_bed'].target)
+        self.nozzle_at_touch.append(self.heaters['extruder'].target)
+        self.e_at_touch.append(self.toolhead.pos[3])
         i = min(self.touches, len(self.trigger_heights) - 1)
         self.touches += 1
         self.sim.tool_z = self.sim.bed_z + self.trigger_heights[i]
@@ -318,6 +323,7 @@ class FakePrinter:
         sim.hx = self.objects['hx711s']
         sim.dirz = self.objects['dirzctl']
         self.objects['probe'].heaters = self.objects['heaters'].heaters
+        self.objects['probe'].toolhead = self.objects['toolhead']
 
     def get_reactor(self):
         return self.reactor
@@ -523,6 +529,28 @@ class CalibrateTest(SimTest):
         bed = printer.objects['heaters'].heaters['heater_bed']
         self.assertEqual(bed.waits, [80.])
         self.assertEqual(set(printer.objects['probe'].bed_at_touch), {80.})
+
+    def test_nozzle_hot_and_retracted_without_wipe(self):
+        # Marlin measures with a 200 C nozzle and 50 mm of filament
+        # pulled back, also when the wipe is skipped
+        sim, printer, azo = make(bed_z=0.8)
+        azo.calibrate(clean=False)
+        probe = printer.objects['probe']
+        nozzle = printer.objects['heaters'].heaters['extruder']
+        self.assertEqual(nozzle.waits, [200., 140.])
+        self.assertEqual(set(probe.nozzle_at_touch), {200.})
+        self.assertEqual(set(probe.e_at_touch), {-50.})
+        self.assertAlmostEqual(printer.objects['toolhead'].pos[3], 0.)
+        self.assertNotIn("G28 Z", printer.objects['gcode'].scripts)
+
+    def test_nozzle_temp_zero_skips_heat_and_retract(self):
+        sim, printer, azo = make(bed_z=0.8)
+        azo.nozzle_temp = 0.
+        azo.calibrate(clean=False)
+        probe = printer.objects['probe']
+        nozzle = printer.objects['heaters'].heaters['extruder']
+        self.assertEqual(nozzle.waits, [])
+        self.assertEqual(set(probe.e_at_touch), {0.})
 
     def test_command_saves_and_applies(self):
         sim, printer, azo = make(bed_z=0.8)
