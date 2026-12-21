@@ -7,14 +7,36 @@
 # Run from the repository root:
 #   python3 -m unittest discover -s test/auto_z_offset
 #
+# Every nozzle touch writes its DEBUG=1 trace (summary plus all 64
+# readings) to $AUTO_Z_OFFSET_TRACE, by default auto_z_offset_trace.log
+# in the temp directory.
+#
 # This file may be distributed under the terms of the GNU GPLv3 license.
-import collections, logging, os, random, sys, unittest
+import collections, logging, os, random, sys, tempfile, unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..',
                                 'klippy'))
 from extras import auto_z_offset
 
 FREQ = 72000000.
+TRACE_LOG = os.environ.get(
+    'AUTO_Z_OFFSET_TRACE',
+    os.path.join(tempfile.gettempdir(), 'auto_z_offset_trace.log'))
+trace_handler = None
+
+
+def setUpModule():
+    global trace_handler
+    trace_handler = logging.FileHandler(TRACE_LOG, mode='w')
+    trace_handler.setFormatter(logging.Formatter('%(message)s'))
+    root = logging.getLogger()
+    root.addHandler(trace_handler)
+    root.setLevel(logging.INFO)
+    sys.stderr.write("auto_z_offset touch traces: %s\n" % (TRACE_LOG,))
+
+def tearDownModule():
+    logging.getLogger().removeHandler(trace_handler)
+    trace_handler.close()
 
 
 class CommandError(Exception):
@@ -212,6 +234,7 @@ class FakeGCode:
 
     def respond_info(self, msg, log=True):
         self.messages.append(msg)
+        logging.info(msg)
 
     def run_script_from_command(self, script):
         self.scripts.append(script)
@@ -321,10 +344,18 @@ def make(trigger_heights=(1.6,), **sim_args):
     printer = FakePrinter(sim, trigger_heights)
     azo = auto_z_offset.AutoZOffset(FakeConfig(printer))
     azo._handle_connect()
+    azo.debug = True
+    logging.info("-- bed_z=%.3f trigger_heights=%s stiffness=%d", sim.bed_z,
+                 list(trigger_heights), sim.stiffness)
     return sim, printer, azo
 
 
-class ProbePointTest(unittest.TestCase):
+class SimTest(unittest.TestCase):
+    def setUp(self):
+        logging.info("==== %s", self.id())
+
+
+class ProbePointTest(SimTest):
     def test_finds_bed_and_returns(self):
         for bed_z in (0.6, 1.0, 1.37):
             sim, printer, azo = make(bed_z=bed_z, seed=int(bed_z * 100))
@@ -361,7 +392,7 @@ class ProbePointTest(unittest.TestCase):
         self.assertLess(abs(z - 1.0), 0.04)
 
 
-class DebugTest(unittest.TestCase):
+class DebugTest(SimTest):
     def probe(self, debug, **sim_args):
         sim, printer, azo = make(**sim_args)
         gcmd = FakeGCmd({'DEBUG': debug})
@@ -371,6 +402,9 @@ class DebugTest(unittest.TestCase):
                 azo.cmd_AUTO_Z_OFFSET_PROBE(gcmd)
             except CommandError:
                 pass
+        # assertLogs held back the records; pass them on to the trace log
+        for record in logs.records:
+            trace_handler.handle(record)
         return printer.objects['gcode'].messages, logs.output, azo
 
     def test_summary_and_trace(self):
@@ -397,7 +431,7 @@ class DebugTest(unittest.TestCase):
                         messages)
 
 
-class CalibrateTest(unittest.TestCase):
+class CalibrateTest(SimTest):
     # offset = trigger height - thermal offset (0.05) + extra squish (0.02)
     def test_offset_without_cleaning(self):
         sim, printer, azo = make(trigger_heights=(1.6,), bed_z=0.8)
@@ -433,7 +467,7 @@ class CalibrateTest(unittest.TestCase):
 
     def test_command_saves_and_applies(self):
         sim, printer, azo = make(bed_z=0.8)
-        gcmd = FakeGCmd({'CLEAN_NOZZLE': 0})
+        gcmd = FakeGCmd({'CLEAN_NOZZLE': 0, 'DEBUG': 1})
         azo.cmd_AUTO_Z_OFFSET(gcmd)
         saved = printer.objects['configfile'].saved[('bltouch', 'z_offset')]
         self.assertLess(abs(float(saved) - 1.57), 0.02)
