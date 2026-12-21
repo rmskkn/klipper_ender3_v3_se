@@ -15,6 +15,7 @@ LOWPASS_K = 0.9         # weight of the new sample (LFILTER_K1_NEW)
 MIN_HOLD = 2000         # counts the contact must exceed
 MAX_HOLD = 10000        # counts that stop the descent unconditionally
 SENSOR_MIN_NOISE = 100  # a live HX711 shows at least this much spread
+MIN_CONTACT_INDEX = PI_COUNT // 4  # earliest knee in the analysed half
 # Y shift of the press point for each Multiple_Hight() attempt. Marlin
 # subtracts from the same position every time, so the shifts add up.
 ATTEMPT_Y_SHIFTS = (0., -5., -5., -10., -20.)
@@ -119,14 +120,19 @@ def find_contact(window):
 def contact_ok(window, index, min_hold=MIN_HOLD):
     # Marlin documents ProbeAcq::outIndex as valid only inside
     # (PI_COUNT*2/3, PI_COUNT-1) of the analysed half, but never checks
-    # it. A knee outside that range means the force already rose before
-    # the half started, or the window was not full. The force at the knee
-    # must also still be near rest: on a slow rise the window holds only
-    # pressing readings and the knee lands on one of them.
-    half = index - (len(window) - PI_COUNT)
+    # it. A slow force rise (a touch far from the gauge) triggers 10 or
+    # more readings after contact, which puts a correct knee as low as 13.
+    # So accept the knee from PI_COUNT/4 on, but require every analysed
+    # reading up to and including it to be at rest (below min_hold / 2).
+    # That rejects a window that was not full, a force that already rose
+    # before the analysed half, and a knee that landed on pressing
+    # readings.
+    start = len(window) - PI_COUNT
+    half = index - start
     return (len(window) >= WINDOW
-            and PI_COUNT * 2. / 3. < half < PI_COUNT - 1
-            and abs(window[index]) < min_hold / 2.)
+            and MIN_CONTACT_INDEX <= half < PI_COUNT - 1
+            and max([abs(x) for x in window[start:index + 1]])
+                < min_hold / 2.)
 
 def heights_at(times, start_time, end_time, start_z, end_z):
     # Nozzle Z for each sample time of a constant speed descent.

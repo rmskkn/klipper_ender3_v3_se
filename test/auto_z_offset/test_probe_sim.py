@@ -402,6 +402,15 @@ class ProbePointTest(SimTest):
                             % (stiffness, pressed))
             self.assertAlmostEqual(sim.dz, 0., places=9)
 
+    def test_far_touch_accepted(self):
+        # 300 and 260 counts per reading: the trigger comes 10 to 13
+        # readings after contact, outside Marlin's outIndex range
+        for stiffness in (15000., 13000.):
+            sim, printer, azo = make(bed_z=1.0, stiffness=stiffness)
+            z = azo.probe_point([25., 28., 3.], 0.02, 2000, 10000)
+            self.assertLess(abs(z - 1.0), 0.02,
+                            "stiffness %d measured %.4f" % (stiffness, z))
+
     def test_probe_times_agree(self):
         sim, printer, azo = make(bed_z=1.0)
         z = azo.probe_times([0., 15., 3.], 3, 0.2, 0.03, 2000, 5000)

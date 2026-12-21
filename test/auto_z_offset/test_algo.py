@@ -119,6 +119,37 @@ class TriggerTest(unittest.TestCase):
         window = readings[hit + 1 - algo.WINDOW:hit + 1]
         self.assertFalse(algo.contact_ok(window, algo.find_contact(window)))
 
+    def test_far_touch_contact_accepted(self):
+        # 300 counts per reading triggers 10-12 readings after contact,
+        # which puts the knee below Marlin's PI_COUNT*2/3
+        for seed in range(20):
+            readings = descent(150, 400, 300., seed=seed)
+            hit = first_trigger(readings)
+            window = readings[hit + 1 - algo.WINDOW:hit + 1]
+            idx = algo.find_contact(window)
+            half = idx - (len(window) - algo.PI_COUNT)
+            self.assertLess(half, algo.PI_COUNT * 2. / 3.)
+            self.assertTrue(algo.contact_ok(window, idx), "seed %d" % seed)
+            self.assertLessEqual(abs(hit + 1 - len(window) + idx - 150), 2)
+
+    def test_accepted_contacts_stay_close(self):
+        # Whatever the rise, an accepted contact is at most 3 readings
+        # (0.06 mm) from the true one, with noise of 100 counts
+        for slope in (150., 200., 240., 260., 300., 400., 800., 2000.):
+            for seed in range(30):
+                contact = 120 + seed
+                readings = descent(contact, 520, slope, noise=100.,
+                                   seed=seed)
+                hit = first_trigger(readings)
+                if hit is None:
+                    continue
+                window = readings[max(0, hit + 1 - algo.WINDOW):hit + 1]
+                idx = algo.find_contact(window)
+                if algo.contact_ok(window, idx):
+                    found = hit + 1 - len(window) + idx
+                    self.assertLessEqual(abs(found - contact), 3,
+                                         "slope %d seed %d" % (slope, seed))
+
 
 class HeightTest(unittest.TestCase):
     def test_heights_interpolate_and_clamp(self):
