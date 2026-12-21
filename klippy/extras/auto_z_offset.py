@@ -165,7 +165,8 @@ class AutoZOffset:
                                                count=2)
         self.clean_end = config.getfloatlist('clean_end', (0., 60.), count=2)
         self.clean_temp = config.getfloat('clean_temp', 200., above=0.)
-        self.clean_bed_temp = config.getfloat('clean_bed_temp', 65., minval=0.)
+        # Marlin always measures on a bed heated to 65 C
+        self.bed_temp = config.getfloat('bed_temp', 65., minval=0.)
         self.done_temp = config.getfloat('done_temp', 140., minval=0.)
         self.retract = config.getfloat('retract', 50., minval=0.)
         self.retract_speed = config.getfloat('retract_speed', 4., above=0.)
@@ -341,7 +342,7 @@ class AutoZOffset:
         pos[3] += distance
         self._move(pos, self.retract_speed)
 
-    def clean_nozzle(self):
+    def clean_nozzle(self, bed_temp):
         # clearByBed: heat up, pull the filament back, then drag the
         # nozzle along the bed 0.1 mm below the touch height to wipe off
         # what hangs on it
@@ -350,7 +351,7 @@ class AutoZOffset:
         self._move([None, None, self.horizontal_move_z], self.lift_speed)
         self._move([sx, sy - 10., None], self.speed)
         self._set_state('heating')
-        self._set_temps(self.clean_temp, self.clean_bed_temp, True)
+        self._set_temps(self.clean_temp, bed_temp, True)
         self._set_state('cleaning')
         if self.retract:
             self._extrude(-self.retract)
@@ -408,17 +409,25 @@ class AutoZOffset:
             self.gcode.run_script_from_command("G28")
         return offset
 
-    def calibrate(self, clean):
-        # getZOffset() and M8015: optional nozzle cleaning, then probe
-        # pairs until two offsets agree. Returns the probe z_offset.
+    def calibrate(self, clean, bed_temp=None):
+        # getZOffset() and M8015: heat the bed, optionally clean the
+        # nozzle, then probe pairs until two offsets agree. Returns the
+        # probe z_offset. bed_temp 0 leaves the bed as it is.
+        if bed_temp is None:
+            bed_temp = self.bed_temp
+        bed_temp = bed_temp or None
         try:
             self._set_state('homing')
+            self._set_temps(None, bed_temp, False)
             self.gcode.run_script_from_command("G28")
             retracted = False
             try:
                 if clean:
-                    self.clean_nozzle()
+                    self.clean_nozzle(bed_temp)
                     retracted = self.retract > 0.
+                elif bed_temp:
+                    self._set_state('heating')
+                    self._set_temps(None, bed_temp, True)
                 offset = algo.pick_agreeing(self.height_one, self.tolerance)
             finally:
                 if retracted:
@@ -489,9 +498,10 @@ class AutoZOffset:
         # before SAVE_CONFIG and the restart.
         clean = gcmd.get_int('CLEAN_NOZZLE', 1, minval=0, maxval=1)
         apply = gcmd.get_int('APPLY', 1, minval=0, maxval=1)
+        bed_temp = gcmd.get_float('BED_TEMP', self.bed_temp, minval=0.)
         self.debug = gcmd.get_int('DEBUG', 0, minval=0, maxval=1) == 1
         try:
-            offset = self.calibrate(clean)
+            offset = self.calibrate(clean, bed_temp)
         finally:
             self.debug = False
         self.gcode.run_script_from_command("G28")

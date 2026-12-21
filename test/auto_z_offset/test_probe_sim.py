@@ -204,6 +204,7 @@ class FakeHeater:
     def __init__(self, target):
         self.target = target
         self.lowest = target
+        self.waits = []                 # targets waited for, in order
 
     def get_temp(self, eventtime):
         return 0., self.target
@@ -223,6 +224,8 @@ class FakeHeaters:
     def set_temperature(self, heater, temp, wait=False):
         heater.target = temp
         heater.lowest = min(heater.lowest, temp)
+        if wait:
+            heater.waits.append(temp)
 
 
 class FakeGCode:
@@ -271,6 +274,8 @@ class FakeProbe:
         self.sim = sim
         self.trigger_heights = list(trigger_heights)
         self.touches = 0
+        self.heaters = None             # FakeHeaters.heaters, set by printer
+        self.bed_at_touch = []          # bed target at each probe touch
 
     def get_offsets(self, gcmd=None):
         return -23., -14.5, 1.655
@@ -279,6 +284,7 @@ class FakeProbe:
         return self
 
     def run_probe(self, gcmd):
+        self.bed_at_touch.append(self.heaters['heater_bed'].target)
         i = min(self.touches, len(self.trigger_heights) - 1)
         self.touches += 1
         self.sim.tool_z = self.sim.bed_z + self.trigger_heights[i]
@@ -311,6 +317,7 @@ class FakePrinter:
             'configfile': FakeConfigfile()}
         sim.hx = self.objects['hx711s']
         sim.dirz = self.objects['dirzctl']
+        self.objects['probe'].heaters = self.objects['heaters'].heaters
 
     def get_reactor(self):
         return self.reactor
@@ -492,6 +499,30 @@ class CalibrateTest(SimTest):
         self.assertIn("G28 Z", printer.objects['gcode'].scripts)
         heaters = printer.objects['heaters'].heaters
         self.assertEqual(heaters['extruder'].target, 140.)
+
+    def test_bed_heated_before_touches(self):
+        # Marlin always measures on a 65 C bed, also without the wipe
+        sim, printer, azo = make(bed_z=0.8)
+        azo.calibrate(clean=False)
+        bed = printer.objects['heaters'].heaters['heater_bed']
+        self.assertEqual(bed.waits, [65.])
+        self.assertEqual(set(printer.objects['probe'].bed_at_touch), {65.})
+        self.assertEqual(bed.target, 65.)
+
+    def test_bed_temp_zero_leaves_bed(self):
+        sim, printer, azo = make(bed_z=0.8)
+        azo.cmd_AUTO_Z_OFFSET(FakeGCmd({'CLEAN_NOZZLE': 0, 'BED_TEMP': 0,
+                                        'DEBUG': 1}))
+        bed = printer.objects['heaters'].heaters['heater_bed']
+        self.assertEqual(bed.waits, [])
+        self.assertEqual(set(printer.objects['probe'].bed_at_touch), {60.})
+
+    def test_bed_temp_parameter_used_by_wipe(self):
+        sim, printer, azo = make(bed_z=0.8)
+        azo.cmd_AUTO_Z_OFFSET(FakeGCmd({'BED_TEMP': 80, 'DEBUG': 1}))
+        bed = printer.objects['heaters'].heaters['heater_bed']
+        self.assertEqual(bed.waits, [80.])
+        self.assertEqual(set(printer.objects['probe'].bed_at_touch), {80.})
 
     def test_command_saves_and_applies(self):
         sim, printer, azo = make(bed_z=0.8)
