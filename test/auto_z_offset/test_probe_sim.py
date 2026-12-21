@@ -8,7 +8,7 @@
 #   python3 -m unittest discover -s test/auto_z_offset
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
-import collections, os, random, sys, unittest
+import collections, logging, os, random, sys, unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..',
                                 'klippy'))
@@ -359,6 +359,42 @@ class ProbePointTest(unittest.TestCase):
         sim, printer, azo = make(bed_z=1.0)
         z = azo.probe_times([0., 15., 3.], 3, 0.2, 0.03, 2000, 5000)
         self.assertLess(abs(z - 1.0), 0.04)
+
+
+class DebugTest(unittest.TestCase):
+    def probe(self, debug, **sim_args):
+        sim, printer, azo = make(**sim_args)
+        gcmd = FakeGCmd({'DEBUG': debug})
+        with self.assertLogs(level='INFO') as logs:
+            logging.info("test start")
+            try:
+                azo.cmd_AUTO_Z_OFFSET_PROBE(gcmd)
+            except CommandError:
+                pass
+        return printer.objects['gcode'].messages, logs.output, azo
+
+    def test_summary_and_trace(self):
+        messages, logs, azo = self.probe(1, bed_z=1.0)
+        summary = [m for m in messages if 'rise' in m]
+        self.assertEqual(len(summary), 1)
+        # 40000 counts/mm at 0.02 mm per reading
+        rise = float(summary[0].split('rise ')[1].split()[0])
+        self.assertLess(abs(rise - 800.), 80., summary[0])
+        trace = [l for l in logs if 'touch trace' in l]
+        self.assertEqual(len(trace), 1)
+        self.assertEqual(len(trace[0].split('\n')), 1 + 64)
+        self.assertFalse(azo.debug)
+
+    def test_off_by_default(self):
+        messages, logs, azo = self.probe(0, bed_z=1.0)
+        self.assertFalse([m for m in messages if 'rise' in m])
+        self.assertFalse([l for l in logs if 'touch trace' in l])
+
+    def test_weak_gauge_reports_highest_count(self):
+        # Far from the gauge: 160 counts per reading never triggers
+        messages, logs, azo = self.probe(1, bed_z=1.0, stiffness=8000.)
+        self.assertTrue([m for m in messages if 'no trigger' in m],
+                        messages)
 
 
 class CalibrateTest(unittest.TestCase):

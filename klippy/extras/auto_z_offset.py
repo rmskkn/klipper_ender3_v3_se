@@ -172,6 +172,7 @@ class AutoZOffset:
         self.state = 'idle'
         self.last_z_offset = None
         self.last_contact_z = None
+        self.debug = False
         self.sensor = PressSensor(self.printer)
         self.z = DirectZ(self.printer)
         self.printer.register_event_handler('klippy:connect',
@@ -264,20 +265,46 @@ class AutoZOffset:
             self.sensor.stop()
             motion = self.z.wait(duration + 1.)
             self.z.move(True, motion.counts, self.lift_speed)
+        end_z = start_z - motion.counts * count_mm
+        readings = window if window is not None else self.sensor.readings()
+        heights = algo.heights_at([t for t, v in readings], motion.start_time,
+                                  motion.end_time, start_z, end_z)
+        vals = [v - base for t, v in readings]
         if window is None:
+            self._debug_trace(heights, vals, None)
             raise self.printer.command_error(
                 "auto_z_offset: no contact within %.1f mm" % self.max_travel)
-        vals = [v - base for t, v in window]
         index = algo.find_contact(vals)
+        self._debug_trace(heights, vals, index)
         if not algo.contact_ok(len(vals), index):
             raise self.printer.command_error(
                 "auto_z_offset: no clean contact in the last %d readings,"
                 " start at least %.2f mm above the bed"
                 % (algo.PI_COUNT, algo.WINDOW * step_mm))
-        end_z = start_z - motion.counts * count_mm
-        heights = algo.heights_at([t for t, v in window], motion.start_time,
-                                  motion.end_time, start_z, end_z)
         return heights[index]
+
+    def _debug_trace(self, heights, vals, index):
+        # Marlin SHOW_MSG: the force curve of one touch. klippy.log gets
+        # every reading, the console a summary for setting min_hold.
+        if not self.debug or not vals:
+            return
+        logging.info("auto_z_offset: touch trace (z, counts above rest):\n%s",
+                     "\n".join(["%.4f %d" % (z, v)
+                                for z, v in zip(heights, vals)]))
+        if index is None:
+            self.gcode.respond_info(
+                "auto_z_offset: no trigger, %d readings, highest %d counts"
+                " above rest" % (len(vals), max(vals)))
+            return
+        after = len(vals) - 1 - index
+        rise = (vals[-1] - vals[index]) / float(after) if after else 0.
+        self.gcode.respond_info(
+            "auto_z_offset: contact at reading %d of %d (z=%.4f), trigger"
+            " %d readings later at z=%.4f, %d counts above rest, rise %.0f"
+            " counts per reading, rest noise %d"
+            % (index - (len(vals) - algo.PI_COUNT), algo.PI_COUNT,
+               heights[index], after, heights[-1], vals[-1], rise,
+               max(vals[:index + 1]) - min(vals[:index + 1])))
 
     def probe_times(self, pos, max_times, max_err, step_mm, min_hold,
                     max_hold):
@@ -447,7 +474,11 @@ class AutoZOffset:
         step = gcmd.get_float('STEP', self.probe_step, above=0.)
         min_hold = gcmd.get_int('MIN_HOLD', self.min_hold, minval=1)
         max_hold = gcmd.get_int('MAX_HOLD', self.max_hold, minval=min_hold)
-        z = self.probe_point(pos, step, min_hold, max_hold)
+        self.debug = gcmd.get_int('DEBUG', 0, minval=0, maxval=1) == 1
+        try:
+            z = self.probe_point(pos, step, min_hold, max_hold)
+        finally:
+            self.debug = False
         gcmd.respond_info("auto_z_offset: nozzle touches at x=%.3f y=%.3f"
                           " z=%.4f" % (pos[0], pos[1], z))
 
@@ -457,7 +488,11 @@ class AutoZOffset:
         # before SAVE_CONFIG and the restart.
         clean = gcmd.get_int('CLEAN_NOZZLE', 1, minval=0, maxval=1)
         apply = gcmd.get_int('APPLY', 1, minval=0, maxval=1)
-        offset = self.calibrate(clean)
+        self.debug = gcmd.get_int('DEBUG', 0, minval=0, maxval=1) == 1
+        try:
+            offset = self.calibrate(clean)
+        finally:
+            self.debug = False
         self.gcode.run_script_from_command("G28")
         configfile = self.printer.lookup_object('configfile')
         configfile.set(self.probe_section, 'z_offset', "%.3f" % (offset,))
