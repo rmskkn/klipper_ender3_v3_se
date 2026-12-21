@@ -54,6 +54,7 @@ class Sim:
         self.tool_z = 5.                # where the toolhead puts Z
         self.dz = 0.                    # offset from direct Z moves
         self.lowest_z = float('inf')    # lowest nozzle Z reached
+        self.events = []                # dwells and probe touches, in order
         self.count_mm = 0.005
         self.hx = None
         self.dirz = None
@@ -187,6 +188,9 @@ class FakeToolhead:
     def wait_moves(self):
         pass
 
+    def dwell(self, delay):
+        self.sim.events.append(('dwell', delay, self.pos[3]))
+
     def get_position(self):
         return list(self.pos)
 
@@ -290,6 +294,7 @@ class FakeProbe:
         self.bed_at_touch.append(self.heaters['heater_bed'].target)
         self.nozzle_at_touch.append(self.heaters['extruder'].target)
         self.e_at_touch.append(self.toolhead.pos[3])
+        self.sim.events.append(('touch',))
         i = min(self.touches, len(self.trigger_heights) - 1)
         self.touches += 1
         self.sim.tool_z = self.sim.bed_z + self.trigger_heights[i]
@@ -551,6 +556,24 @@ class CalibrateTest(SimTest):
         nozzle = printer.objects['heaters'].heaters['extruder']
         self.assertEqual(nozzle.waits, [])
         self.assertEqual(set(probe.e_at_touch), {0.})
+
+    def test_no_soak_by_default(self):
+        sim, printer, azo = make(bed_z=0.8)
+        azo.calibrate(clean=False)
+        self.assertFalse([e for e in sim.events if e[0] == 'dwell'])
+
+    def test_soak_after_heat_and_retract(self):
+        sim, printer, azo = make(bed_z=0.8)
+        azo.soak_time = 120.
+        azo.calibrate(clean=True)
+        self.assertEqual(sim.events[0], ('dwell', 120., -50.))
+        self.assertEqual(len([e for e in sim.events if e[0] == 'dwell']), 1)
+
+    def test_soak_parameter(self):
+        sim, printer, azo = make(bed_z=0.8)
+        azo.cmd_AUTO_Z_OFFSET(FakeGCmd({'CLEAN_NOZZLE': 0, 'SOAK': 30,
+                                        'DEBUG': 1}))
+        self.assertEqual(sim.events[0][:2], ('dwell', 30.))
 
     def test_command_saves_and_applies(self):
         sim, printer, azo = make(bed_z=0.8)
