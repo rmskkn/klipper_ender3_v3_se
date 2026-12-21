@@ -53,6 +53,7 @@ class Sim:
         self.rnd = random.Random(seed)
         self.tool_z = 5.                # where the toolhead puts Z
         self.dz = 0.                    # offset from direct Z moves
+        self.lowest_z = float('inf')    # lowest nozzle Z reached
         self.count_mm = 0.005
         self.hx = None
         self.dirz = None
@@ -65,6 +66,7 @@ class Sim:
             self.t = min(t_end, self.t + 0.0005)
             self.dirz.update(self.t)
             self.hx.update(self.t)
+            self.lowest_z = min(self.lowest_z, self.nozzle_z())
 
 
 class FakeMCU:
@@ -386,6 +388,20 @@ class ProbePointTest(SimTest):
             azo.probe_point([25., 28., 3.], 0.02, 2000, 10000)
         self.assertAlmostEqual(sim.dz, 0., places=9)
 
+    def test_slow_rise_stops_at_max_hold(self):
+        # Before the raw limit, 240 counts per reading or less never
+        # stopped the nozzle (up to 8 mm into the bed in this simulation),
+        # and 240 per reading then returned a contact 0.86 mm too low
+        for stiffness in (12000., 8000., 3000.):
+            sim, printer, azo = make(bed_z=1.0, stiffness=stiffness)
+            with self.assertRaises(CommandError):
+                azo.probe_point([25., 28., 3.], 0.02, 2000, 10000)
+            pressed = sim.bed_z - sim.lowest_z
+            self.assertLess(pressed, 10000. / stiffness + 0.1,
+                            "stiffness %d pressed %.3f mm"
+                            % (stiffness, pressed))
+            self.assertAlmostEqual(sim.dz, 0., places=9)
+
     def test_probe_times_agree(self):
         sim, printer, azo = make(bed_z=1.0)
         z = azo.probe_times([0., 15., 3.], 3, 0.2, 0.03, 2000, 5000)
@@ -424,11 +440,14 @@ class DebugTest(SimTest):
         self.assertFalse([m for m in messages if 'rise' in m])
         self.assertFalse([l for l in logs if 'touch trace' in l])
 
-    def test_weak_gauge_reports_highest_count(self):
-        # Far from the gauge: 160 counts per reading never triggers
+    def test_weak_gauge_reports_rise(self):
+        # Far from the gauge: 160 counts per reading stops on the raw
+        # limit, and the summary shows the slow rise
         messages, logs, azo = self.probe(1, bed_z=1.0, stiffness=8000.)
-        self.assertTrue([m for m in messages if 'no trigger' in m],
-                        messages)
+        summary = [m for m in messages if 'rise' in m]
+        self.assertEqual(len(summary), 1, messages)
+        rise = float(summary[0].split('rise ')[1].split()[0])
+        self.assertLess(abs(rise - 160.), 30., summary[0])
 
 
 class CalibrateTest(SimTest):

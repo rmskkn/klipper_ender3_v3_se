@@ -276,10 +276,11 @@ class AutoZOffset:
                 "auto_z_offset: no contact within %.1f mm" % self.max_travel)
         index = algo.find_contact(vals)
         self._debug_trace(heights, vals, index)
-        if not algo.contact_ok(len(vals), index):
+        if not algo.contact_ok(vals, index, min_hold):
             raise self.printer.command_error(
-                "auto_z_offset: no clean contact in the last %d readings,"
-                " start at least %.2f mm above the bed"
+                "auto_z_offset: no clean contact in the last %d readings."
+                " Start at least %.2f mm above the bed, or the force rises"
+                " too slowly here (check with DEBUG=1)"
                 % (algo.PI_COUNT, algo.WINDOW * step_mm))
         return heights[index]
 

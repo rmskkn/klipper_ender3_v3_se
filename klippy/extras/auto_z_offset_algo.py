@@ -74,6 +74,12 @@ def check_trigger(window, min_hold=MIN_HOLD, max_hold=MAX_HOLD):
     if abs(v[-1]) > max_hold and abs(v[-2]) > max_hold \
        and abs(v[-3]) > max_hold:
         return True
+    # The same limit on the readings themselves. Marlin names an unfiltered
+    # value for this check (unfitDifVal) but tests the high-passed one,
+    # which levels off on a slow force rise and then never reaches
+    # max_hold, so the nozzle kept pressing.
+    if len(window) >= 3 and min([abs(x) for x in window[-3:]]) > max_hold:
+        return True
     if len(window) < WINDOW:
         return False
     # The last three readings rise and top every earlier one
@@ -110,14 +116,17 @@ def find_contact(window):
             best = i
     return max(0, PI_COUNT + best - pad)
 
-def contact_ok(window_len, index):
+def contact_ok(window, index, min_hold=MIN_HOLD):
     # Marlin documents ProbeAcq::outIndex as valid only inside
     # (PI_COUNT*2/3, PI_COUNT-1) of the analysed half, but never checks
     # it. A knee outside that range means the force already rose before
-    # the half started, or the window was not full.
-    half = index - (window_len - PI_COUNT)
-    return (window_len >= WINDOW
-            and PI_COUNT * 2. / 3. < half < PI_COUNT - 1)
+    # the half started, or the window was not full. The force at the knee
+    # must also still be near rest: on a slow rise the window holds only
+    # pressing readings and the knee lands on one of them.
+    half = index - (len(window) - PI_COUNT)
+    return (len(window) >= WINDOW
+            and PI_COUNT * 2. / 3. < half < PI_COUNT - 1
+            and abs(window[index]) < min_hold / 2.)
 
 def heights_at(times, start_time, end_time, start_z, end_z):
     # Nozzle Z for each sample time of a constant speed descent.

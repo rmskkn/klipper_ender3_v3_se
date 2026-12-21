@@ -90,7 +90,7 @@ class TriggerTest(unittest.TestCase):
             found = hit + 1 - len(window) + idx
             self.assertLessEqual(abs(found - contact), 3,
                                  "contact %d found %d" % (contact, found))
-            self.assertTrue(algo.contact_ok(len(window), idx))
+            self.assertTrue(algo.contact_ok(window, idx))
 
     def test_contact_rejected_when_ramp_fills_half(self):
         # Contact 25 readings into the descent: the force already rises
@@ -98,11 +98,26 @@ class TriggerTest(unittest.TestCase):
         readings = descent(25, 200, 800.)
         hit = first_trigger(readings)
         window = readings[hit + 1 - algo.WINDOW:hit + 1]
-        self.assertFalse(algo.contact_ok(len(window),
-                                         algo.find_contact(window)))
+        self.assertFalse(algo.contact_ok(window, algo.find_contact(window)))
 
     def test_contact_rejected_on_short_window(self):
-        self.assertFalse(algo.contact_ok(40, 30))
+        self.assertFalse(algo.contact_ok([0.] * 40, 30))
+
+    def test_slow_rise_stops_on_raw_limit(self):
+        # 200 counts per reading never trips the filtered checks; the raw
+        # readings stop the descent one reading past max_hold
+        readings = descent(150, 400, 200.)
+        hit = first_trigger(readings, max_hold=10000)
+        self.assertIsNotNone(hit)
+        self.assertGreater(min(readings[hit - 2:hit + 1]), 10000)
+        self.assertLessEqual(readings[hit - 3], 10000 + 200)
+
+    def test_slow_rise_contact_rejected(self):
+        # The knee of a window full of pressing readings is not a contact
+        readings = descent(150, 400, 200.)
+        hit = first_trigger(readings, max_hold=10000)
+        window = readings[hit + 1 - algo.WINDOW:hit + 1]
+        self.assertFalse(algo.contact_ok(window, algo.find_contact(window)))
 
 
 class HeightTest(unittest.TestCase):
