@@ -1,4 +1,5 @@
 import logging
+import functools
 import math
 import time
 import textwrap
@@ -222,10 +223,6 @@ class E3v3seDisplay:
     time_since_movement = 0
     display_dim_timeout = 300
 
-    # Misc menu entries drawn before the custom macros
-    MISC_MESH_VIEWER = 0
-    MISC_MESH_CALIBRATE = 1
-    MISC_FIXED_ITEMS = 2
     mesh_busy = False  # Calibrate or save running, ignore the encoder
     select_mesh = select_t()  # Mesh viewer button: 0 = Back, 1 = Save
 
@@ -281,6 +278,7 @@ class E3v3seDisplay:
 
     print_preview = 38
     MeshViewer = 39
+    PluginScreen = 40
 
     MINUNITMULT = 10
 
@@ -603,6 +601,20 @@ class E3v3seDisplay:
         # Icon finder feature
         self.gcode.register_command("ENDER_SE_DISPLAY_ICON_FINDER", self.cmd_IconFinder, desc="Icon Finder")
 
+        # Remote plugin feature: an API client describes menus in JSON
+        self.plugins = {}
+        self.plugin_stack = []     # Open plugin menus: {"title", "rows"} per level
+        self.plugin_return = "misc"  # Built-in menu to go back to
+        self.plugin_rows = []      # Visible (plugin name, item) rows of the top level
+        self.select_plugin = select_t()
+        self.index_plugin = self.MROWS
+        self.plugin_edit = None
+        self.plugin_shown = {}
+        self.attached = {}         # Visible attached rows per built-in menu
+        self.last_screen = None
+        webhooks = self.printer.lookup_object("webhooks")
+        webhooks.register_endpoint("e3v3se_display/plugin", self._wh_plugin)
+
         self.serial_bridge = E3V3SEPrinterSerialBridge(self.config)
 
         self.serial_bridge.register_callback(
@@ -840,7 +852,7 @@ class E3v3seDisplay:
         if encoder_state == self.ENCODER_DIFF_NO:
             return
 
-        item_count = self.MISC_FIXED_ITEMS + len(self.custom_macros)
+        item_count = len(self.Misc_Items())
 
         if encoder_state == self.ENCODER_DIFF_CW or encoder_state == self.ENCODER_DIFF_FAST_CW:
             if self.select_misc.inc(1 + item_count):
@@ -866,24 +878,39 @@ class E3v3seDisplay:
                 else:
                     self.Move_Highlight(-1, self.select_misc.now + self.MROWS - self.index_misc)# Move highlight
         elif encoder_state == self.ENCODER_DIFF_ENTER:
-            index = self.select_misc.now - 1 # -1 for "Back"
             if self.select_misc.now == 0: # Back
                 self.select_misc.set(0)
                 self.Goto_MainMenu()
-            elif index == self.MISC_MESH_VIEWER:
-                self.Draw_Mesh_Viewer()
-            elif index == self.MISC_MESH_CALIBRATE:
-                self.Start_Mesh_Calibrate()
             else:
-                macro = self.custom_macros[index - self.MISC_FIXED_ITEMS]
-                self.log("Running custom macro '%s'" % macro["id"])
+                _, _, action = self.Misc_Items()[self.select_misc.now - 1] # -1 for "Back"
+                action()
 
-                try:
-                    self.gcode.run_script_from_command(macro["gcode"])
-                except Exception as e:
-                    self.error("Error running custom macro '%s': %s" % (macro["id"], e))
-                    self.gcode.respond_info("Error running custom macro '%s': %s" % (macro["id"], e))
-                    self.show_popup("Error: %s" % e)
+    def Misc_Items(self):
+        # (icon, label, action) for each Misc entry after "Back"
+        items = [
+            (self.icon_PrintSize, "Bed mesh", self.Draw_Mesh_Viewer),
+            (self.icon_AutoLeveling, "Calibrate mesh", self.Start_Mesh_Calibrate),
+        ]
+        for name in self.plugins:
+            desc = self.plugins[name]["desc"]
+            if "items" not in desc:
+                continue  # Attaches to built-in menus only
+            items.append((desc.get("icon", self.icon_file), desc["label"],
+                          functools.partial(self.Open_Plugin_Screen, name)))
+        for macro in self.custom_macros:
+            items.append((macro["icon"], macro["label"],
+                          functools.partial(self.Run_Custom_Macro, macro)))
+        return items
+
+    def Run_Custom_Macro(self, macro):
+        self.log("Running custom macro '%s'" % macro["id"])
+
+        try:
+            self.gcode.run_script_from_command(macro["gcode"])
+        except Exception as e:
+            self.error("Error running custom macro '%s': %s" % (macro["id"], e))
+            self.gcode.respond_info("Error running custom macro '%s': %s" % (macro["id"], e))
+            self.show_popup("Error: %s" % e)
 
     def HMI_MeshViewer(self):
         encoder_state = self.get_encoder_state()
@@ -911,7 +938,7 @@ class E3v3seDisplay:
             return
 
         if encoder_state == self.ENCODER_DIFF_CW or encoder_state == self.ENCODER_DIFF_FAST_CW:
-            if self.select_prepare.inc(1 + self.PREPARE_CASE_TOTAL):
+            if self.select_prepare.inc(1 + self.PREPARE_CASE_TOTAL + self.Attached_Count("prepare")):
                 if (
                     self.select_prepare.now > self.MROWS
                     and self.select_prepare.now > self.index_prepare
@@ -934,6 +961,8 @@ class E3v3seDisplay:
                     if self.pd.HAS_PREHEAT:
                         if self.index_prepare == self.PREPARE_CASE_COOL:
                             self.Item_Prepare_Cool(self.MROWS)
+                    if self.index_prepare == self.PREPARE_PLUGIN:
+                        self.Draw_Attached_Row("prepare", self.MROWS)
                 else:
                     self.Move_Highlight(
                         1, self.select_prepare.now + self.MROWS - self.index_prepare
@@ -1016,6 +1045,9 @@ class E3v3seDisplay:
                     self.pd.zero_fan_speeds()
                 self.pd.disable_all_heaters()
 
+            elif self.select_prepare.now == self.PREPARE_PLUGIN:  # Plugin row
+                self.Run_Attached_Row("prepare")
+
             elif self.select_prepare.now == self.PREPARE_CASE_LANG:  # Toggle Language
                 #self.HMI_ToggleLanguage()
                 self.Draw_Prepare_Menu()
@@ -1026,7 +1058,7 @@ class E3v3seDisplay:
             return
 
         if encoder_state == self.ENCODER_DIFF_CW or encoder_state == self.ENCODER_DIFF_FAST_CW:
-            if self.select_control.inc(1 + self.CONTROL_CASE_TOTAL):
+            if self.select_control.inc(1 + self.CONTROL_CASE_TOTAL + self.Attached_Count("control")):
                 if (
                     self.select_control.now > self.MROWS
                     and self.select_control.now > self.index_control
@@ -1096,6 +1128,8 @@ class E3v3seDisplay:
             if self.select_control.now == self.CONTROL_CASE_INFO:  # Info
                 self.checkkey = self.Info
                 self.Draw_Info_Menu()
+            if self.select_control.now == self.CONTROL_PLUGIN:  # Plugin row
+                self.Run_Attached_Row("control")
 
     def HMI_FeatureNotAvailable(self):
         """
@@ -1267,6 +1301,11 @@ class E3v3seDisplay:
                     self.Draw_Mesh_Busy("Busy")
                 else:
                     self.Draw_Mesh_Viewer()
+            elif self.popup_caller == self.PluginScreen:
+                if self.plugin_stack:
+                    self.Draw_Plugin_Menu()
+                else:
+                    self.Goto_Builtin_Menu(self.plugin_return)
             elif self.popup_caller == self.Info:
                 self.Draw_Info_Menu()
             elif self.popup_caller == self.TemperatureID:
@@ -1341,7 +1380,7 @@ class E3v3seDisplay:
         if encoder_state == self.ENCODER_DIFF_NO:
             return
         if encoder_state == self.ENCODER_DIFF_CW or encoder_state == self.ENCODER_DIFF_FAST_CW:
-            if self.select_tune.inc(1 + self.TUNE_CASE_TOTAL):
+            if self.select_tune.inc(1 + self.TUNE_CASE_TOTAL + self.Attached_Count("tune")):
                 if (
                     self.select_tune.now > self.MROWS
                     and self.select_tune.now > self.index_tune
@@ -1396,6 +1435,8 @@ class E3v3seDisplay:
                     self.MBASE(self.TUNE_CASE_ZOFF) - 10,
                     self.pd.HMI_ValueStruct.offset_value,
                 )
+            elif self.select_tune.now == self.TUNE_PLUGIN:  # Plugin row
+                self.Run_Attached_Row("tune")
 
     def HMI_PrintSpeed(self):
         encoder_state = self.get_encoder_state()
@@ -2840,19 +2881,10 @@ class E3v3seDisplay:
         else:
             self.Draw_Menu_Line(row, self.icon_file, fl)
 
-    # Display a custom macro item
-    def Draw_CustomMacroItem(self, item, row=0):
-        macro = self.custom_macros[item]
-        self.Draw_Menu_Line(row, macro["icon"], macro["label"])
-
-    # Display a Misc menu item: the fixed mesh entries, then the custom macros
+    # Display a Misc menu item: the mesh entries, plugins, then the custom macros
     def Draw_Misc_Item(self, item, row=0):
-        if item == self.MISC_MESH_VIEWER:
-            self.Draw_Menu_Line(row, self.icon_PrintSize, "Bed mesh")
-        elif item == self.MISC_MESH_CALIBRATE:
-            self.Draw_Menu_Line(row, self.icon_AutoLeveling, "Calibrate mesh")
-        else:
-            self.Draw_CustomMacroItem(item - self.MISC_FIXED_ITEMS, row)
+        icon, label, _ = self.Misc_Items()[item]
+        self.Draw_Menu_Line(row, icon, label)
 
     def Draw_Confirm_Cancel_Buttons(self):
         if self.select_confirm.now == 1:
@@ -3118,6 +3150,7 @@ class E3v3seDisplay:
         )
 
         scroll = self.MROWS - self.index_prepare
+        self.attached["prepare"] = self.Attached_Rows("prepare")
         # self.Frame_TitleCopy(1, 178, 2, 229, 14)  # "Prepare"
         self.Draw_Back_First(self.select_prepare.now == 0)  # < Back
         if scroll + self.PREPARE_CASE_MOVE <= self.MROWS:
@@ -3139,6 +3172,8 @@ class E3v3seDisplay:
         if self.pd.HAS_PREHEAT:
             if scroll + self.PREPARE_CASE_COOL <= self.MROWS:
                 self.Item_Prepare_Cool(self.PREPARE_CASE_COOL)  # Cooldown
+        if scroll + self.PREPARE_PLUGIN <= self.MROWS:
+            self.Draw_Attached_Row("prepare", scroll + self.PREPARE_PLUGIN)  # Plugins
         if self.select_prepare.now:
             self.Draw_Menu_Cursor(self.select_prepare.now)
         self.Draw_Status_Area()
@@ -3173,6 +3208,8 @@ class E3v3seDisplay:
         self.Draw_More_Icon(2)
         self.Draw_Menu_Line_With_Only_Icons(3, self.icon_info, self.icon_TEXT_Info)
         self.Draw_More_Icon(3)
+        self.attached["control"] = self.Attached_Rows("control")
+        self.Draw_Attached_Row("control", self.CONTROL_PLUGIN)
         self.Draw_Status_Area()
 
     def Draw_Misc_Menu(self):
@@ -3194,11 +3231,11 @@ class E3v3seDisplay:
         self.Clear_Menu_Area() # Leave title bar unchanged, clear only middle of screen
         self.Draw_Back_First()
 
-        item_count = min(self.MISC_FIXED_ITEMS + len(self.custom_macros), self.MROWS)
+        item_count = min(len(self.Misc_Items()), self.MROWS)
         for i in range(item_count):
             self.Draw_Misc_Item(i, i + 1)
 
-        if len(self.custom_macros) == 0:
+        if not self.custom_macros and not any("items" in p["desc"] for p in self.plugins.values()):
             self.lcd.draw_string_centered(
                 False,
                 self.lcd.font_16x32,
@@ -3435,6 +3472,8 @@ class E3v3seDisplay:
                 self.MBASE(self.TUNE_CASE_ZOFF) - 10,
                 self.pd.BABY_Z_VAR * 100,
             )
+        self.attached["tune"] = self.Attached_Rows("tune")
+        self.Draw_Attached_Row("tune", self.TUNE_PLUGIN)
 
     def Draw_Temperature_Menu(self):
         self.Clear_Main_Window()
@@ -3994,6 +4033,462 @@ class E3v3seDisplay:
             self.mesh_busy = False
             self.Draw_Mesh_Viewer()
             self.show_popup("Save failed: %s" % e)
+
+    # ---------------- Remote plugins ----------------
+    # An API client (klippy.sock, or the same socket forwarded over SSH)
+    # sends one JSON description to e3v3se_display/plugin;
+    # scripts/e3v3se_display_plugin.py builds it from Python. The display
+    # runs the menus itself: rows of text, live values from printer objects,
+    # buttons and number editors that run gcode or send an "action" event
+    # back to the client, and submenus. "items" adds a Misc entry, "attach"
+    # adds rows to the end of Prepare, Control or Tune (one row per menu;
+    # several attached rows share a "Plugins" submenu). Any row can carry
+    # "show_if", and every client gets a "screen" event when the display
+    # changes screens. Long click always leaves the plugin menus. The
+    # plugin lives as long as the client's connection.
+    #
+    # {"name": "demo", "label": "Plugin demo", "icon": 14, "items": [
+    #   {"type": "text", "label": "Hello"},
+    #   {"type": "value", "label": "Nozzle", "object": "extruder",
+    #    "field": "temperature", "format": "{:.1f} C"},
+    #   {"type": "button", "label": "Preheat", "gcode": "M104 S200"},
+    #   {"type": "button", "label": "Ping", "action": "ping"},
+    #   {"type": "number", "label": "Speed", "value": 100, "min": 10,
+    #    "max": 200, "step": 10, "gcode": "M220 S{value}"},
+    #   {"type": "menu", "label": "Filament", "items": [...]}],
+    #  "attach": {"tune": [
+    #   {"type": "button", "label": "Pause", "gcode": "PAUSE",
+    #    "show_if": {"object": "print_stats", "field": "state",
+    #                "in": ["printing"]}}]}}
+
+    PLUGIN_MAX_ITEMS = 20      # Rows per menu
+    PLUGIN_MAX_TOTAL = 200     # Rows per plugin, all menus together
+    PLUGIN_MAX_DEPTH = 4       # Menu levels per plugin
+    PLUGIN_VALUE_X = 150  # Values sit right of the labels, 11 characters wide
+    PLUGIN_MENUS = ("prepare", "control", "tune")  # Built-in menus for "attach"
+    PREPARE_PLUGIN = PREPARE_CASE_TOTAL + 1  # Attached row, after Cooldown
+    CONTROL_PLUGIN = CONTROL_CASE_TOTAL + 1  # After Info
+    TUNE_PLUGIN = TUNE_CASE_TOTAL + 1        # After Z-offset, the last row that fits
+
+    SCREEN_NAMES = {
+        MainMenu: "main", SelectFile: "files", Prepare: "prepare",
+        Control: "control", Misc: "misc", PrintProcess: "printing",
+        AxisMove: "move", TemperatureID: "temperature", Motion: "motion",
+        Info: "info", Tune: "tune", MessagePopup: "popup",
+        ManualProbeProcess: "manual_probe", print_preview: "print_preview",
+        MeshViewer: "mesh", PluginScreen: "plugin",
+    }
+
+    def _wh_plugin(self, web_request):
+        desc = web_request.get_dict("plugin")
+        self._check_plugin(web_request.error, desc)
+        name = desc["name"]
+        cconn = web_request.get_client_connection()
+        old = self.plugins.get(name)
+        if old is not None and old["cconn"] is not cconn and not old["cconn"].is_closed():
+            raise web_request.error("Plugin '%s' is already registered" % name)
+        self.plugins[name] = {
+            "cconn": cconn,
+            "template": web_request.get_dict("response_template", {}),
+            "desc": desc,
+        }
+        self.Plugins_Changed([name])
+        screen, title = self.Current_Screen()
+        self.Plugin_Event(name, "screen", screen=screen, title=title)
+
+    def _check_plugin(self, error, desc):
+        # Raise error() for any bad field; other exceptions would shut down klippy
+        self._need(error, desc, "name", (str,), "plugin")
+        self._need(error, desc, "label", (str,), "plugin")
+        self._need(error, desc, "icon", (int,), "plugin", optional=True)
+        if "items" not in desc and "attach" not in desc:
+            raise error("plugin: needs 'items' or 'attach'")
+        total = 0
+        if "items" in desc:
+            total += self._check_items(error, desc["items"], "items", 1)
+        if "attach" in desc:
+            self._need(error, desc, "attach", (dict,), "plugin")
+            for menu, items in desc["attach"].items():
+                if menu not in self.PLUGIN_MENUS:
+                    raise error("attach: unknown menu '%s'" % menu)
+                total += self._check_items(error, items, "attach.%s" % menu, 1,
+                                           ("button", "menu"))
+        if total > self.PLUGIN_MAX_TOTAL:
+            raise error("plugin: more than %d rows" % self.PLUGIN_MAX_TOTAL)
+
+    def _need(self, error, obj, key, types, where, optional=False):
+        if key not in obj:
+            if not optional:
+                raise error("%s: missing '%s'" % (where, key))
+        elif type(obj[key]) not in types:
+            raise error("%s: '%s' has the wrong type" % (where, key))
+
+    def _check_items(self, error, items, where, depth, kinds=None):
+        # Check one menu level and the menus below it; return the row count
+        if type(items) is not list:
+            raise error("%s: must be a list" % where)
+        if not 1 <= len(items) <= self.PLUGIN_MAX_ITEMS:
+            raise error("%s: needs 1 to %d entries" % (where, self.PLUGIN_MAX_ITEMS))
+        if depth > self.PLUGIN_MAX_DEPTH:
+            raise error("%s: menus nest at most %d levels" % (where, self.PLUGIN_MAX_DEPTH))
+        need = functools.partial(self._need, error)
+        total = len(items)
+        for i, item in enumerate(items):
+            here = "%s[%d]" % (where, i)
+            if not isinstance(item, dict):
+                raise error("%s: must be an object" % here)
+            need(item, "type", (str,), here)
+            need(item, "label", (str,), here)
+            kind = item["type"]
+            if kinds is not None and kind not in kinds:
+                raise error("%s: type '%s' is not allowed here" % (here, kind))
+            if "show_if" in item:
+                need(item, "show_if", (dict,), here)
+                cond = item["show_if"]
+                need(cond, "object", (str,), here + ".show_if")
+                need(cond, "field", (str,), here + ".show_if")
+                need(cond, "in", (list,), here + ".show_if")
+            if kind == "value":
+                need(item, "object", (str,), here)
+                need(item, "field", (str,), here)
+                need(item, "format", (str,), here, optional=True)
+            elif kind in ("button", "number"):
+                if ("gcode" in item) == ("action" in item):
+                    raise error("%s: needs one of 'gcode' or 'action'" % here)
+                need(item, "gcode", (str,), here, optional=True)
+                need(item, "action", (str,), here, optional=True)
+                if kind == "number":
+                    for key in ("value", "min", "max", "step"):
+                        need(item, key, (int, float), here)
+                    if not item["min"] <= item["value"] <= item["max"] or item["step"] <= 0:
+                        raise error("%s: needs min <= value <= max and step > 0" % here)
+            elif kind == "menu":
+                total += self._check_items(error, item.get("items"), here + ".items", depth + 1)
+            elif kind != "text":
+                raise error("%s: unknown type '%s'" % (here, kind))
+        return total
+
+    def Plugin_Event(self, name, event, **params):
+        plugin = self.plugins.get(name)
+        if plugin is None or plugin["cconn"].is_closed():
+            return
+        msg = dict(plugin["template"])
+        msg["params"] = dict(params, event=event)
+        plugin["cconn"].send(msg)
+
+    def Current_Screen(self):
+        screen = self.SCREEN_NAMES.get(self.checkkey, "other")
+        title = None
+        if self.checkkey == self.PluginScreen and self.plugin_stack:
+            title = self.plugin_stack[-1]["title"]
+        return screen, title
+
+    def Report_Screen(self):
+        # Tell every plugin when the display shows another screen
+        current = self.Current_Screen()
+        if current == self.last_screen:
+            return
+        self.last_screen = current
+        for name in list(self.plugins):
+            self.Plugin_Event(name, "screen", screen=current[0], title=current[1])
+
+    def Plugin_Visible(self, item):
+        cond = item.get("show_if")
+        if cond is None:
+            return True
+        obj = self.printer.lookup_object(cond["object"], None)
+        if obj is None or not hasattr(obj, "get_status"):
+            return False
+        try:
+            return obj.get_status(self.reactor.monotonic()).get(cond["field"]) in cond["in"]
+        except Exception:
+            return False
+
+    def Attached_Rows(self, menu):
+        # (plugin name, item) for the visible rows plugins attach to a built-in menu
+        return [(name, item)
+                for name, plugin in self.plugins.items()
+                for item in plugin["desc"].get("attach", {}).get(menu, [])
+                if self.Plugin_Visible(item)]
+
+    def Draw_Attached_Row(self, menu, row):
+        # One row at the end of a built-in menu; the rows of all plugins
+        # share it, and more than one opens a "Plugins" submenu. The menu's
+        # Draw function fills self.attached[menu] first.
+        rows = self.attached.get(menu)
+        if not rows:
+            return
+        if len(rows) == 1:
+            name, item = rows[0]
+            icon = self.plugins[name]["desc"].get("icon", self.icon_file)
+            label, more = item["label"], item["type"] == "menu"
+        else:
+            icon, label, more = self.icon_file, "Plugins", True
+        self.Draw_Menu_Line(row, icon, label)
+        if more:
+            self.Draw_More_Icon(row)
+
+    def Attached_Count(self, menu):
+        return 1 if self.attached.get(menu) else 0
+
+    def Run_Attached_Row(self, menu):
+        rows = self.attached.get(menu)
+        if not rows:
+            return
+        self.plugin_return = menu
+        self.plugin_stack = []
+        if len(rows) > 1:
+            self.Push_Plugin_Menu("Plugins", rows)
+            return
+        name, item = rows[0]
+        if item["type"] == "menu":
+            self.Push_Plugin_Menu(item["label"], [(name, sub) for sub in item["items"]])
+        else:
+            self.Run_Plugin_Item(name, item)  # A button stays in the built-in menu
+
+    def Open_Plugin_Screen(self, name):
+        # The plugin's Misc entry
+        desc = self.plugins[name]["desc"]
+        self.plugin_return = "misc"
+        self.plugin_stack = []
+        self.Push_Plugin_Menu(desc["label"], [(name, item) for item in desc["items"]])
+
+    def Push_Plugin_Menu(self, title, rows):
+        self.plugin_stack.append({"title": title, "rows": rows})
+        self.Draw_Plugin_Menu()
+
+    def Pop_Plugin_Menu(self):
+        self.plugin_stack.pop()
+        if self.plugin_stack:
+            self.Draw_Plugin_Menu()
+        else:
+            self.Leave_Plugin_Screen()
+
+    def Leave_Plugin_Screen(self):
+        self.plugin_stack = []
+        self.Goto_Builtin_Menu(self.plugin_return)
+
+    def Goto_Builtin_Menu(self, menu):
+        if menu == "prepare":
+            self.checkkey = self.Prepare
+            self.select_prepare.reset()
+            self.index_prepare = self.MROWS
+            self.Draw_Prepare_Menu()
+        elif menu == "control":
+            self.checkkey = self.Control
+            self.select_control.reset()
+            self.index_control = self.MROWS
+            self.Draw_Control_Menu()
+        elif menu == "tune":
+            self.checkkey = self.Tune
+            self.select_tune.reset()
+            self.index_tune = self.MROWS
+            self.Draw_Tune_Menu()
+        else:
+            self.Goto_Misc_Menu()
+
+    def Draw_Plugin_Menu(self):
+        level = self.plugin_stack[-1]
+        self.checkkey = self.PluginScreen
+        self.plugin_rows = [r for r in level["rows"] if self.Plugin_Visible(r[1])]
+        self.select_plugin.reset()
+        self.index_plugin = self.MROWS
+        self.plugin_edit = None  # Index of the number row being edited
+        self.plugin_shown = {}   # Value text drawn for each row index
+        self.Clear_Screen()
+        self.lcd.draw_string_centered(
+            False,
+            self.lcd.font_8x8,
+            self.color_white,
+            self.color_background_black,
+            self.MENU_CHR_W,
+            self.MENU_CHR_W,
+            self.lcd.screen_width / 2,
+            self.HEADER_HEIGHT / 2,
+            level["title"]
+        )
+        self.Draw_Back_First()
+        for i in range(min(len(self.plugin_rows), self.MROWS)):
+            self.Draw_Plugin_Item(i, i + 1)
+
+    def Plugin_Value_Text(self, item):
+        if item["type"] == "number":
+            return "{:g}".format(item["value"])
+        if item["type"] != "value":
+            return None
+        obj = self.printer.lookup_object(item["object"], None)
+        if obj is None or not hasattr(obj, "get_status"):
+            return "n/a"
+        try:
+            status = obj.get_status(self.reactor.monotonic())
+            value = status.get(item["field"])
+            if value is None:
+                return "n/a"
+            return item.get("format", "{}").format(value)
+        except Exception:
+            # Runs from the display timer; a bad format must not stop it
+            return "error"
+
+    def Draw_Plugin_Item(self, index, row):
+        item = self.plugin_rows[index][1]
+        self.Draw_Menu_Line(row, False, item["label"])
+        if item["type"] == "menu":
+            self.Draw_More_Icon(row)
+        self.Draw_Plugin_Value(index, row)
+
+    def Draw_Plugin_Value(self, index, row):
+        text = self.Plugin_Value_Text(self.plugin_rows[index][1])
+        self.plugin_shown[index] = text
+        if text is None:
+            return
+        color = self.color_yellow if index == self.plugin_edit else self.color_white
+        self.lcd.draw_string(
+            True,
+            self.lcd.font_8x8,
+            color,
+            self.color_background_black,
+            self.PLUGIN_VALUE_X,
+            self.MBASE(row) - 5,
+            "%11s" % text[:11]
+        )
+
+    def Plugin_Row(self, index):
+        # Screen row of an item, or None when scrolled out of view
+        row = index + 1 - (self.index_plugin - self.MROWS)
+        return row if 0 <= row <= self.MROWS else None
+
+    def Refresh_Plugin_Screen(self):
+        # Called every second while a plugin menu is open
+        level_rows = self.plugin_stack[-1]["rows"]
+        visible = [r for r in level_rows if self.Plugin_Visible(r[1])]
+        if [id(r[1]) for r in visible] != [id(r[1]) for r in self.plugin_rows]:
+            if self.plugin_edit is None:
+                self.Draw_Plugin_Menu()  # A show_if changed: lay the menu out again
+            return
+        for index, (_, item) in enumerate(self.plugin_rows):
+            row = self.Plugin_Row(index)
+            if (item["type"] == "value" and row is not None
+                    and self.Plugin_Value_Text(item) != self.plugin_shown.get(index)):
+                self.Draw_Plugin_Value(index, row)
+
+    def Run_Plugin_Item(self, name, item):
+        value = item.get("value")
+        if "action" in item:
+            self.Plugin_Event(name, "action", action=item["action"], value=value)
+            return
+        script = item["gcode"]
+        if value is not None:
+            script = script.replace("{value}", "{:g}".format(value))
+        # Run outside the key handler, like Klipper's own menu does
+        self.reactor.register_callback(lambda e: self._run_plugin_gcode(script))
+
+    def _run_plugin_gcode(self, script):
+        try:
+            self.gcode.run_script(script)
+        except Exception as e:
+            self.show_popup("Error: %s" % e)
+
+    def HMI_PluginScreen(self):
+        encoder_state = self.get_encoder_state()
+        if encoder_state == self.ENCODER_DIFF_NO:
+            return
+        if encoder_state == self.ENCODER_DIFF_LONG_ENTER:
+            self.Leave_Plugin_Screen()
+            return
+        rows = self.plugin_rows
+        turn = 0
+        if encoder_state in (self.ENCODER_DIFF_CW, self.ENCODER_DIFF_FAST_CW):
+            turn = 1
+        elif encoder_state in (self.ENCODER_DIFF_CCW, self.ENCODER_DIFF_FAST_CCW):
+            turn = -1
+
+        if self.plugin_edit is not None:
+            # Editing a number: turn changes it, click applies it
+            index = self.plugin_edit
+            name, item = rows[index]
+            if turn:
+                value = round(item["value"] + turn * item["step"], 6)
+                item["value"] = min(max(value, item["min"]), item["max"])
+            elif encoder_state == self.ENCODER_DIFF_ENTER:
+                self.plugin_edit = None
+                self.Run_Plugin_Item(name, item)
+            self.Draw_Plugin_Value(index, self.Plugin_Row(index))
+            return
+
+        if turn > 0:
+            if self.select_plugin.inc(1 + len(rows)):
+                if self.select_plugin.now > self.MROWS and self.select_plugin.now > self.index_plugin:
+                    # Cursor past the last item, scroll up
+                    self.index_plugin = self.select_plugin.now
+                    self.Scroll_Menu(self.scroll_up)
+                    self.Draw_Plugin_Item(self.select_plugin.now - 1, self.MROWS)
+                else:
+                    self.Move_Highlight(1, self.select_plugin.now + self.MROWS - self.index_plugin)
+        elif turn < 0:
+            if self.select_plugin.dec():
+                if self.select_plugin.now < self.index_plugin - self.MROWS:
+                    # Cursor past the first item, scroll down
+                    self.index_plugin -= 1
+                    self.Scroll_Menu(self.scroll_down)
+                    if self.index_plugin == self.MROWS:
+                        self.Draw_Back_First()
+                    else:
+                        self.Draw_Plugin_Item(self.select_plugin.now - 1, 0)
+                else:
+                    self.Move_Highlight(-1, self.select_plugin.now + self.MROWS - self.index_plugin)
+        elif encoder_state == self.ENCODER_DIFF_ENTER:
+            if self.select_plugin.now == 0:  # Back to the parent menu
+                self.Pop_Plugin_Menu()
+                return
+            index = self.select_plugin.now - 1
+            name, item = rows[index]
+            if item["type"] == "button":
+                self.Run_Plugin_Item(name, item)
+            elif item["type"] == "menu":
+                self.Push_Plugin_Menu(item["label"], [(name, sub) for sub in item["items"]])
+            elif item["type"] == "number":
+                self.plugin_edit = index
+                self.Draw_Plugin_Value(index, self.Plugin_Row(index))
+
+    def Plugins_Changed(self, names, gone=False):
+        # A plugin came, went or sent a new description: redraw what shows it.
+        # Open plugin menus keep their rows until they close, unless the
+        # plugin went away.
+        if gone and any(n in names for level in self.plugin_stack for n, _ in level["rows"]):
+            if self.checkkey == self.PluginScreen:
+                self.Leave_Plugin_Screen()
+            else:
+                self.plugin_stack = []  # Under a popup: leave on confirm
+        elif self.checkkey == self.Misc:  # Misc rows map to indexes
+            self.Goto_Misc_Menu()
+        elif self.checkkey in (self.Prepare, self.Control, self.Tune):
+            self.Goto_Builtin_Menu(self.SCREEN_NAMES[self.checkkey])
+
+    def Refresh_Attached(self):
+        # Called every second: follow show_if changes of attached rows
+        menu = self.SCREEN_NAMES.get(self.checkkey)
+        if menu not in self.PLUGIN_MENUS:
+            return
+        rows = self.Attached_Rows(menu)
+        old = self.attached.get(menu) or []
+        if [id(item) for _, item in rows] == [id(item) for _, item in old]:
+            return
+        if bool(rows) != bool(old):
+            self.Goto_Builtin_Menu(menu)  # The menu gains or loses its last row
+            return
+        self.attached[menu] = rows
+        row = {"prepare": self.PREPARE_PLUGIN + self.MROWS - self.index_prepare,
+               "control": self.CONTROL_PLUGIN, "tune": self.TUNE_PLUGIN}[menu]
+        if 0 < row <= self.MROWS:
+            self.Draw_Attached_Row(menu, row)
+
+    def Check_Plugins(self):
+        # Called every second: drop plugins whose connection closed
+        closed = [n for n, p in self.plugins.items() if p["cconn"].is_closed()]
+        for name in closed:
+            del self.plugins[name]
+        if closed:
+            self.Plugins_Changed(closed, gone=True)
 
     def Goto_MainMenu(self):
         self.checkkey = self.MainMenu
@@ -4555,6 +5050,10 @@ class E3v3seDisplay:
     def EachMomentUpdate(self, eventtime):
         # variable update
         update = self.pd.update_variable()
+        self.Check_Plugins()
+        if self.checkkey == self.PluginScreen:
+            self.Refresh_Plugin_Screen()
+        self.Refresh_Attached()
         if self.last_status != self.pd.status:
             self.last_status = self.pd.status
             print(self.pd.status)
@@ -4612,7 +5111,7 @@ class E3v3seDisplay:
                 self.CompletedHoming()
 
         # If not in the following, draw the status area
-        status_area_blocklist = [self.MainMenu, self.MessagePopup, self.Misc, self.ManualProbeProcess, self.IconFinder, self.MeshViewer]
+        status_area_blocklist = [self.MainMenu, self.MessagePopup, self.Misc, self.ManualProbeProcess, self.IconFinder, self.MeshViewer, self.PluginScreen]
         if update and self.checkkey not in status_area_blocklist:
             self.Draw_Status_Area(update)
 
@@ -4629,6 +5128,7 @@ class E3v3seDisplay:
             self.lcd.set_backlight_brightness(40)
             self.is_dimmed = False
 
+        self.Report_Screen()
         return eventtime + self._update_interval
 
     def encoder_has_data(self):
@@ -4706,8 +5206,11 @@ class E3v3seDisplay:
             self.HMI_PrintPreview()
         elif self.checkkey == self.MeshViewer:
             self.HMI_MeshViewer()
+        elif self.checkkey == self.PluginScreen:
+            self.HMI_PluginScreen()
 
         self.time_since_movement = 0
+        self.Report_Screen()
 
     def log(self, msg, *args, **kwargs):
         if self._logging:
