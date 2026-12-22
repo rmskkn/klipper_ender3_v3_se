@@ -487,6 +487,27 @@ class PrinterData:
         self.sendGCode('G28') # home the printer
         self.sendGCode('PRTOUCH_PROBE_OFFSET CLEAR_NOZZLE=0 APPLY_Z_ADJUST=1') # use the prtouch to find the z offset and apply it
 
+    def get_probed_mesh(self):
+        # bed_mesh status with the probed points, or None without a mesh
+        bed_mesh = self.printer.lookup_object("bed_mesh", None)
+        if bed_mesh is None:
+            return None
+        mesh = bed_mesh.get_status()
+        if not mesh["probed_matrix"][0]:
+            return None
+        return mesh
+
+    def mesh_calibrate(self):
+        # run_script raises on a gcode error, so the display can report it
+        self.gcode.run_script('G28\nBED_MESH_CALIBRATE')
+
+    def save_config_pending(self):
+        configfile = self.printer.lookup_object("configfile")
+        return configfile.get_status(None)["save_config_pending"]
+
+    def save_config(self):
+        self.gcode.run_script('SAVE_CONFIG') # writes printer.cfg and restarts Klipper
+
     def resume_job(self):
         self.sendGCode('RESUME') # resume the print
 

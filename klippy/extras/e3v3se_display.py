@@ -222,6 +222,13 @@ class E3v3seDisplay:
     time_since_movement = 0
     display_dim_timeout = 300
 
+    # Misc menu entries drawn before the custom macros
+    MISC_MESH_VIEWER = 0
+    MISC_MESH_CALIBRATE = 1
+    MISC_FIXED_ITEMS = 2
+    mesh_busy = False  # Calibrate or save running, ignore the encoder
+    select_mesh = select_t()  # Mesh viewer button: 0 = Back, 1 = Save
+
     MainMenu = 0
     SelectFile = 1
     Prepare = 2
@@ -273,6 +280,7 @@ class E3v3seDisplay:
     IconFinder = 37
 
     print_preview = 38
+    MeshViewer = 39
 
     MINUNITMULT = 10
 
@@ -832,19 +840,19 @@ class E3v3seDisplay:
         if encoder_state == self.ENCODER_DIFF_NO:
             return
 
-        custom_macro_count = len(self.custom_macros)
+        item_count = self.MISC_FIXED_ITEMS + len(self.custom_macros)
 
-        if (encoder_state == self.ENCODER_DIFF_CW or encoder_state == self.ENCODER_DIFF_FAST_CW) and custom_macro_count:
-            if self.select_misc.inc(1 + custom_macro_count):
+        if encoder_state == self.ENCODER_DIFF_CW or encoder_state == self.ENCODER_DIFF_FAST_CW:
+            if self.select_misc.inc(1 + item_count):
                 index = self.select_misc.now - 1 # -1 for "Back"
                 if self.select_misc.now > self.MROWS and self.select_misc.now > self.index_misc:
                     # Cursor past the last item, scroll up
                     self.index_misc = self.select_misc.now
                     self.Scroll_Menu(self.scroll_up)
-                    self.Draw_CustomMacroItem(index, self.MROWS)
+                    self.Draw_Misc_Item(index, self.MROWS)
                 else:
                     self.Move_Highlight(1, self.select_misc.now + self.MROWS - self.index_misc)# Move highlight
-        elif (encoder_state == self.ENCODER_DIFF_CCW or encoder_state == self.ENCODER_DIFF_FAST_CCW) and custom_macro_count:
+        elif encoder_state == self.ENCODER_DIFF_CCW or encoder_state == self.ENCODER_DIFF_FAST_CCW:
             if self.select_misc.dec():
                 index = self.select_misc.now - 1 # -1 for "Back"
                 if self.select_misc.now < self.index_misc - self.MROWS:
@@ -854,15 +862,20 @@ class E3v3seDisplay:
                     if self.index_misc == self.MROWS:
                         self.Draw_Back_First()
                     else:
-                        self.Draw_CustomMacroItem(index, self.MROWS)
+                        self.Draw_Misc_Item(index, 0)
                 else:
                     self.Move_Highlight(-1, self.select_misc.now + self.MROWS - self.index_misc)# Move highlight
         elif encoder_state == self.ENCODER_DIFF_ENTER:
+            index = self.select_misc.now - 1 # -1 for "Back"
             if self.select_misc.now == 0: # Back
                 self.select_misc.set(0)
                 self.Goto_MainMenu()
+            elif index == self.MISC_MESH_VIEWER:
+                self.Draw_Mesh_Viewer()
+            elif index == self.MISC_MESH_CALIBRATE:
+                self.Start_Mesh_Calibrate()
             else:
-                macro = self.custom_macros[self.select_misc.now - 1]
+                macro = self.custom_macros[index - self.MISC_FIXED_ITEMS]
                 self.log("Running custom macro '%s'" % macro["id"])
 
                 try:
@@ -871,6 +884,22 @@ class E3v3seDisplay:
                     self.error("Error running custom macro '%s': %s" % (macro["id"], e))
                     self.gcode.respond_info("Error running custom macro '%s': %s" % (macro["id"], e))
                     self.show_popup("Error: %s" % e)
+
+    def HMI_MeshViewer(self):
+        encoder_state = self.get_encoder_state()
+        if self.mesh_busy or encoder_state == self.ENCODER_DIFF_NO:
+            return
+        if encoder_state == self.ENCODER_DIFF_CW or encoder_state == self.ENCODER_DIFF_FAST_CW:
+            if self.select_mesh.inc(2):
+                self.Draw_Mesh_Buttons()
+        elif encoder_state == self.ENCODER_DIFF_CCW or encoder_state == self.ENCODER_DIFF_FAST_CCW:
+            if self.select_mesh.dec():
+                self.Draw_Mesh_Buttons()
+        elif encoder_state == self.ENCODER_DIFF_ENTER:
+            if self.select_mesh.now == 1:
+                self.Start_Save_Config()
+            else:
+                self.Goto_Misc_Menu()
 
     def HMI_Prepare(self):
         """
@@ -1233,6 +1262,11 @@ class E3v3seDisplay:
                 self.Draw_Motion_Menu()
             elif self.popup_caller == self.Misc:
                 self.Draw_Misc_Menu()
+            elif self.popup_caller == self.MeshViewer:
+                if self.mesh_busy:
+                    self.Draw_Mesh_Busy("Busy")
+                else:
+                    self.Draw_Mesh_Viewer()
             elif self.popup_caller == self.Info:
                 self.Draw_Info_Menu()
             elif self.popup_caller == self.TemperatureID:
@@ -2811,6 +2845,15 @@ class E3v3seDisplay:
         macro = self.custom_macros[item]
         self.Draw_Menu_Line(row, macro["icon"], macro["label"])
 
+    # Display a Misc menu item: the fixed mesh entries, then the custom macros
+    def Draw_Misc_Item(self, item, row=0):
+        if item == self.MISC_MESH_VIEWER:
+            self.Draw_Menu_Line(row, self.icon_PrintSize, "Bed mesh")
+        elif item == self.MISC_MESH_CALIBRATE:
+            self.Draw_Menu_Line(row, self.icon_AutoLeveling, "Calibrate mesh")
+        else:
+            self.Draw_CustomMacroItem(item - self.MISC_FIXED_ITEMS, row)
+
     def Draw_Confirm_Cancel_Buttons(self):
         if self.select_confirm.now == 1:
             c1 = self.color_white
@@ -3151,13 +3194,11 @@ class E3v3seDisplay:
         self.Clear_Menu_Area() # Leave title bar unchanged, clear only middle of screen
         self.Draw_Back_First()
 
-        custom_macro_count = len(self.custom_macros)
-        if custom_macro_count > 0:
-            if custom_macro_count > self.MROWS:
-                custom_macro_count = self.MROWS
-            for i in range(custom_macro_count):
-                self.Draw_CustomMacroItem(i, i + 1)
-        else:
+        item_count = min(self.MISC_FIXED_ITEMS + len(self.custom_macros), self.MROWS)
+        for i in range(item_count):
+            self.Draw_Misc_Item(i, i + 1)
+
+        if len(self.custom_macros) == 0:
             self.lcd.draw_string_centered(
                 False,
                 self.lcd.font_16x32,
@@ -3807,6 +3848,153 @@ class E3v3seDisplay:
             "Press to exit"
         )
 
+    def Goto_Misc_Menu(self):
+        self.checkkey = self.Misc
+        self.Clear_Screen()
+        self.Draw_Misc_Menu()
+
+    def Draw_Mesh_Header(self):
+        self.lcd.draw_string_centered(
+            False,
+            self.lcd.font_8x8,
+            self.color_white,
+            self.color_background_black,
+            self.MENU_CHR_W,
+            self.MENU_CHR_W,
+            self.lcd.screen_width / 2,
+            self.HEADER_HEIGHT / 2,
+            "Bed mesh"
+        )
+
+    def Draw_Mesh_Text(self, y, text, color=None):
+        self.lcd.draw_string_centered(
+            False,
+            self.lcd.font_8x8,
+            color or self.color_white,
+            self.color_background_black,
+            self.MENU_CHR_W,
+            0,
+            self.lcd.screen_width / 2,
+            y,
+            text
+        )
+
+    def Mesh_Color(self, t):
+        # RGB565 color for t in 0..1: blue (low), green (middle), red (high)
+        if t < 0.5:
+            r, g, b = 0, int(510 * t), int(255 * (1 - 2 * t))
+        else:
+            r, g, b = int(255 * (2 * t - 1)), int(510 * (1 - t)), 0
+        return ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3)
+
+    def Draw_Mesh_Viewer(self):
+        mesh = self.pd.get_probed_mesh()
+        if mesh is None:
+            self.Goto_Misc_Menu()
+            self.show_popup("No bed mesh loaded. Run Calibrate mesh first.")
+            return
+
+        self.checkkey = self.MeshViewer
+        self.Clear_Screen()
+        self.Draw_Mesh_Header()
+        self.Draw_Mesh_Text(28, "Profile: %s" % mesh["profile_name"])
+
+        matrix = mesh["probed_matrix"]
+        values = [z for row in matrix for z in row]
+        z_min, z_max = min(values), max(values)
+        z_range = z_max - z_min
+
+        rows, cols = len(matrix), len(matrix[0])
+        cell_w, cell_h = 220 // cols, 180 // rows
+        left = (self.lcd.screen_width - cell_w * cols) // 2
+        top = 46
+        # Row 0 of the matrix is the front of the bed, draw it at the bottom
+        for r, row in enumerate(reversed(matrix)):
+            for c, z in enumerate(row):
+                x = left + c * cell_w
+                y = top + r * cell_h
+                t = (z - z_min) / z_range if z_range else 0.5
+                self.lcd.draw_rectangle(
+                    1, self.Mesh_Color(t), x + 1, y + 1, x + cell_w - 1, y + cell_h - 1
+                )
+                text = "%.2f" % z
+                if len(text) * self.MENU_CHR_W < cell_w:  # Skip text in small cells
+                    self.lcd.draw_string_centered(
+                        True,
+                        self.lcd.font_8x8,
+                        self.color_white,
+                        self.color_background_black,
+                        self.MENU_CHR_W,
+                        16,
+                        x + cell_w / 2,
+                        y + cell_h / 2,
+                        text
+                    )
+
+        self.Draw_Mesh_Text(232, "Min %.3f  Max %.3f" % (z_min, z_max))
+        self.Draw_Mesh_Text(250, "Range %.3f" % z_range, self.color_yellow)
+        self.select_mesh.reset()
+        self.Draw_Mesh_Buttons()
+
+    def Draw_Mesh_Buttons(self):
+        for i, label in enumerate(["Back", "Save"]):
+            x = 20 + i * 110
+            frame = self.color_white if self.select_mesh.now == i else self.color_popup_background
+            self.lcd.draw_rectangle(1, self.color_popup_background, x, 274, x + 90, 304)
+            self.lcd.draw_rectangle(0, frame, x, 274, x + 90, 304)
+            self.lcd.draw_string_centered(
+                False,
+                self.lcd.font_8x8,
+                self.color_white,
+                self.color_popup_background,
+                self.MENU_CHR_W,
+                16,
+                x + 45,
+                289,
+                label
+            )
+
+    def Draw_Mesh_Busy(self, text):
+        self.Clear_Screen()
+        self.Draw_Mesh_Header()
+        self.Draw_Mesh_Text(self.lcd.screen_height / 2, text)
+        self.Draw_Mesh_Text(self.lcd.screen_height / 2 + 20, "Please wait")
+
+    def Start_Mesh_Calibrate(self):
+        self.checkkey = self.MeshViewer
+        self.mesh_busy = True
+        self.Draw_Mesh_Busy("Probing bed...")
+        # Run outside the key handler, like Klipper's own menu does
+        self.reactor.register_callback(self._run_mesh_calibrate)
+
+    def _run_mesh_calibrate(self, eventtime):
+        try:
+            self.pd.mesh_calibrate()
+        except Exception as e:
+            self.mesh_busy = False
+            self.Goto_Misc_Menu()
+            self.show_popup("Mesh calibration failed: %s" % e)
+            return
+        self.mesh_busy = False
+        self.Draw_Mesh_Viewer()
+
+    def Start_Save_Config(self):
+        if not self.pd.save_config_pending():
+            self.show_popup("No changes to save.")
+            return
+        self.mesh_busy = True
+        self.Draw_Mesh_Busy("Saving, Klipper restarts")
+        self.reactor.register_callback(self._run_save_config)
+
+    def _run_save_config(self, eventtime):
+        # On success Klipper restarts and the display starts over
+        try:
+            self.pd.save_config()
+        except Exception as e:
+            self.mesh_busy = False
+            self.Draw_Mesh_Viewer()
+            self.show_popup("Save failed: %s" % e)
+
     def Goto_MainMenu(self):
         self.checkkey = self.MainMenu
         self.Clear_Screen()
@@ -4424,7 +4612,7 @@ class E3v3seDisplay:
                 self.CompletedHoming()
 
         # If not in the following, draw the status area
-        status_area_blocklist = [self.MainMenu, self.MessagePopup, self.Misc, self.ManualProbeProcess, self.IconFinder]
+        status_area_blocklist = [self.MainMenu, self.MessagePopup, self.Misc, self.ManualProbeProcess, self.IconFinder, self.MeshViewer]
         if update and self.checkkey not in status_area_blocklist:
             self.Draw_Status_Area(update)
 
@@ -4516,6 +4704,8 @@ class E3v3seDisplay:
             self.HMI_IconFinder()
         elif self.checkkey == self.print_preview:
             self.HMI_PrintPreview()
+        elif self.checkkey == self.MeshViewer:
+            self.HMI_MeshViewer()
 
         self.time_since_movement = 0
 
